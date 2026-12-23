@@ -1,0 +1,34 @@
+name: IssueFox Follow-Up Scout
+
+on:
+  pull_request:
+    types: [closed]
+
+jobs:
+  issuefox:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build issuefox
+        run: cargo build --release -p issuefox-cli
+
+      - name: Scout merged PR for follow-up issues
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          ./target/release/issuefox scan \
+            --ci \
+            --provider antigravity \
+            --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" \
+            --format md >> "$GITHUB_STEP_SUMMARY"

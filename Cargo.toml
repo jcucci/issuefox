@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/issuefox-core",
+    "crates/issuefox-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "AI-driven codebase issue scout — analyzes commits and existing GitHub issues to score, triage, and create high-signal follow-up issues."
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+globset = "0.4"
+hex = "0.4"
+ignore = "0.4"
+inquire = "0.7"
+owo-colors = "4"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wiremock = "0.6"

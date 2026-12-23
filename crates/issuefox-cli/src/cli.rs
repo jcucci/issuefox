@@ -1,0 +1,243 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use issuefox_core::config::{ProviderKind, ScanOverrides};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "issuefox",
+    version,
+    about = "AI-driven codebase issue scout — scores, triages, and creates high-signal GitHub issues."
+)]
+pub struct Cli {
+    /// Path to an explicit config file (overrides .issuefox.toml discovery)
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Enable verbose debug logging
+    #[arg(short, long, global = true)]
+    pub verbose: bool,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Create a starter .issuefox.toml configuration file in the repository root
+    Init(InitArgs),
+
+    /// Scan scoped code and existing issues to propose, score, and triage new issues
+    Scan(Box<ScanArgs>),
+
+    /// Inspect or manage locally dismissed suggestion fingerprints
+    Dismissals(DismissalsArgs),
+
+    /// List supported cloud and local LLM provider presets with recommended Scout/Scorer defaults
+    Providers,
+
+    /// Browse curated or dynamically discovered models (via models.dev or live provider /models)
+    Models(ModelsArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliProvider {
+    Antigravity,
+    Gemini,
+    Anthropic,
+    Openai,
+    Openrouter,
+    Ollama,
+    Lmstudio,
+    OpenaiCompat,
+}
+
+impl From<CliProvider> for ProviderKind {
+    fn from(value: CliProvider) -> Self {
+        match value {
+            CliProvider::Antigravity => ProviderKind::Antigravity,
+            CliProvider::Gemini => ProviderKind::Gemini,
+            CliProvider::Anthropic => ProviderKind::Anthropic,
+            CliProvider::Openai => ProviderKind::Openai,
+            CliProvider::Openrouter => ProviderKind::Openrouter,
+            CliProvider::Ollama => ProviderKind::Ollama,
+            CliProvider::Lmstudio => ProviderKind::Lmstudio,
+            CliProvider::OpenaiCompat => ProviderKind::OpenaiCompat,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Overwrite an existing .issuefox.toml file
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ModelsArgs {
+    /// Filter models to a specific provider preset
+    #[arg(long, value_enum)]
+    pub provider: Option<CliProvider>,
+
+    /// Force-refresh the dynamic models.dev catalog (bypassing 24h local cache)
+    #[arg(long)]
+    pub refresh: bool,
+
+    /// Query the provider's own live /models endpoint directly (ideal for Ollama / LM Studio)
+    #[arg(long)]
+    pub live: bool,
+
+    /// Override provider base URL when using --live
+    #[arg(long)]
+    pub base_url: Option<String>,
+
+    /// Maximum models to display per provider (default: 15)
+    #[arg(long, default_value_t = 15)]
+    pub limit: usize,
+}
+
+#[derive(Debug, Args)]
+pub struct ScanArgs {
+    /// Analyze a git commit range (e.g. main..HEAD or BASE..HEAD)
+    #[arg(long, conflicts_with_all = ["diff", "staged", "paths", "repo"])]
+    pub range: Option<String>,
+
+    /// Analyze unstaged + staged working tree diff
+    #[arg(long, conflicts_with_all = ["range", "staged", "paths", "repo"])]
+    pub diff: bool,
+
+    /// Analyze staged git changes only
+    #[arg(long, conflicts_with_all = ["range", "diff", "paths", "repo"])]
+    pub staged: bool,
+
+    /// Limit analysis to specific comma-separated files or directories
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["range", "diff", "staged", "repo"])]
+    pub paths: Option<Vec<String>>,
+
+    /// Full-repository sweep prioritized by recent git churn
+    #[arg(long, conflicts_with_all = ["range", "diff", "staged", "paths"])]
+    pub repo: bool,
+
+    /// Focus lenses (comma-separated): bugs,tests,tech-debt,security,perf,docs,dx
+    #[arg(long, value_delimiter = ',')]
+    pub focus: Option<Vec<String>>,
+
+    /// Maximum ranked suggestions to surface
+    #[arg(long)]
+    pub max_suggestions: Option<usize>,
+
+    /// Minimum Human Value score (1-10) required to display or create
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=10))]
+    pub min_human_score: Option<u8>,
+
+    /// Minimum AI Readiness score (1-10) filter
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=10))]
+    pub min_ai_score: Option<u8>,
+
+    /// Include low-scoring ("Certified Yak Shave") suggestions
+    #[arg(long)]
+    pub include_low: bool,
+
+    /// Run in non-interactive CI mode (auto-creates issues exceeding thresholds)
+    #[arg(long)]
+    pub ci: bool,
+
+    /// Hard cap on issues auto-created in CI mode
+    #[arg(long)]
+    pub max_create: Option<usize>,
+
+    /// Never create issues; preview what would be created
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output format (defaults to tty interactively, md in --ci mode)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
+
+    /// LLM provider preset
+    #[arg(long, value_enum)]
+    pub provider: Option<CliProvider>,
+
+    /// Override LLM API base URL (e.g., http://localhost:8080/v1 for llama.cpp)
+    #[arg(long)]
+    pub base_url: Option<String>,
+
+    /// Stage 1 (Scout) model identifier (or "latest" for dynamic catalog resolution)
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Stage 2 (Skeptic/Scorer) model identifier
+    #[arg(long)]
+    pub scorer_model: Option<String>,
+
+    /// Dynamically resolve the latest model from models.dev (or live local server)
+    #[arg(long)]
+    pub latest: bool,
+
+    /// Maximum read-only exploration tool turns during Stage 1
+    #[arg(long)]
+    pub max_turns: Option<usize>,
+
+    /// Disable tool calling (single-shot mode for local models without reliable tools)
+    #[arg(long)]
+    pub no_tools: bool,
+
+    /// HTTP timeout in seconds for LLM requests
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
+
+    /// Override GitHub repository slug (owner/name)
+    #[arg(long)]
+    pub repo_slug: Option<String>,
+
+    /// Skip fetching existing GitHub issues (useful for offline or local-only dry runs)
+    #[arg(long)]
+    pub no_issues: bool,
+}
+
+impl ScanArgs {
+    pub fn to_overrides(&self) -> ScanOverrides {
+        ScanOverrides {
+            provider: self.provider.map(Into::into),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            scorer_model: self.scorer_model.clone(),
+            max_turns: self.max_turns,
+            no_tools: self.no_tools,
+            timeout_secs: self.timeout_secs,
+            resolve_latest: self.latest,
+            focus: self.focus.clone(),
+            max_suggestions: self.max_suggestions,
+            min_human_score: self.min_human_score,
+            min_ai_score: self.min_ai_score,
+            include_low: self.include_low,
+            ci_mode: self.ci,
+            max_create: self.max_create,
+            repo_slug: self.repo_slug.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    Tty,
+    Md,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct DismissalsArgs {
+    #[command(subcommand)]
+    pub action: DismissalsAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DismissalsAction {
+    /// List all dismissed suggestion fingerprints
+    List,
+    /// Clear all dismissed suggestion fingerprints
+    Clear,
+    /// Remove a specific dismissed fingerprint by ID or prefix
+    Remove { id: String },
+}

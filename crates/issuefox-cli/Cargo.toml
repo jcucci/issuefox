@@ -1,0 +1,21 @@
+[package]
+name = "issuefox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI frontend for issuefox — interactive terminal triage and headless CI issue scouting."
+
+[[bin]]
+name = "issuefox"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+inquire.workspace = true
+issuefox-core = { path = "../issuefox-core" }
+owo-colors.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

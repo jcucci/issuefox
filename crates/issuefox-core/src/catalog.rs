@@ -1,0 +1,829 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tracing::{debug, warn};
+
+use crate::config::{ProviderConfig, ProviderKind, WireProtocol, user_cache_dir};
+
+const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CatalogSource {
+    Curated,
+    ModelsDev,
+    ModelsDevCache,
+    ProviderLive,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub context_window: Option<u64>,
+    pub max_output: Option<u64>,
+    pub tool_call: Option<bool>,
+    pub reasoning: Option<bool>,
+    pub release_date: Option<String>,
+    pub recommended_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogListing {
+    pub source: CatalogSource,
+    pub provider: ProviderKind,
+    pub models: Vec<ModelInfo>,
+}
+
+/// Curated baseline models (verified Dec 2026) used as instant offline defaults and fallback.
+pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
+    match kind {
+        ProviderKind::Antigravity => vec![
+            ModelInfo {
+                id: "gemini-4-neon".into(),
+                name: "Gemini 4 Neon (Antigravity Flagship)".into(),
+                provider: "antigravity".into(),
+                context_window: Some(1_048_576),
+                max_output: Some(65_536),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-11".into()),
+                recommended_role: Some("scout (default)".into()),
+            },
+            ModelInfo {
+                id: "gemini-4-carbon".into(),
+                name: "Gemini 4 Carbon (Antigravity Frontier Coding)".into(),
+                provider: "antigravity".into(),
+                context_window: Some(1_048_576),
+                max_output: Some(65_536),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-11".into()),
+                recommended_role: Some("scout".into()),
+            },
+            ModelInfo {
+                id: "gemini-4-hydrogen".into(),
+                name: "Gemini 4 Hydrogen (Antigravity Balanced)".into(),
+                provider: "antigravity".into(),
+                context_window: Some(1_048_576),
+                max_output: Some(65_536),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-11".into()),
+                recommended_role: Some("scorer (default)".into()),
+            },
+            ModelInfo {
+                id: "gemini-pro-orchestrator".into(),
+                name: "Gemini Pro Orchestrator (Multi-model Router)".into(),
+                provider: "antigravity".into(),
+                context_window: Some(1_048_576),
+                max_output: Some(65_536),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-11".into()),
+                recommended_role: Some("scout".into()),
+            },
+        ],
+        ProviderKind::Gemini => vec![
+            ModelInfo {
+                id: "gemini-4-hydrogen".into(),
+                name: "Gemini 4 Hydrogen".into(),
+                provider: "gemini".into(),
+                context_window: Some(1_048_576),
+                max_output: Some(65_536),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-11".into()),
+                recommended_role: Some("scout (default)".into()),
+            },
+            ModelInfo {
+                id: "gemini-4-neon".into(),
+                name: "Gemini 4 Neon".into(),
+                provider: "gemini".into(),
+                context_window: Some(1_048_576),
+                max_output: Some(65_536),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-11".into()),
+                recommended_role: Some("deep scout".into()),
+            },
+            ModelInfo {
+                id: "gemini-4-carbon".into(),
+                name: "Gemini 4 Carbon".into(),
+                provider: "gemini".into(),
+                context_window: Some(1_048_576),
+                max_output: Some(65_536),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-11".into()),
+                recommended_role: Some("deep scout".into()),
+            },
+            ModelInfo {
+                id: "gemini-3.8-flash".into(),
+                name: "Gemini 3.8 Flash".into(),
+                provider: "gemini".into(),
+                context_window: Some(1_048_576),
+                max_output: Some(65_536),
+                tool_call: Some(true),
+                reasoning: Some(false),
+                release_date: Some("2026-09".into()),
+                recommended_role: Some("scorer (default)".into()),
+            },
+        ],
+        ProviderKind::Anthropic => vec![
+            ModelInfo {
+                id: "claude-sonnet-5-6".into(),
+                name: "Claude Sonnet 5.6".into(),
+                provider: "anthropic".into(),
+                context_window: Some(200_000),
+                max_output: Some(64_000),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-10".into()),
+                recommended_role: Some("scout (default)".into()),
+            },
+            ModelInfo {
+                id: "claude-opus-5-6".into(),
+                name: "Claude Opus 5.6".into(),
+                provider: "anthropic".into(),
+                context_window: Some(200_000),
+                max_output: Some(64_000),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-10".into()),
+                recommended_role: Some("deep scout".into()),
+            },
+            ModelInfo {
+                id: "claude-fable-5-2".into(),
+                name: "Claude Fable 5.2".into(),
+                provider: "anthropic".into(),
+                context_window: Some(200_000),
+                max_output: Some(64_000),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-09".into()),
+                recommended_role: Some("deep scout".into()),
+            },
+            ModelInfo {
+                id: "claude-haiku-5-5".into(),
+                name: "Claude Haiku 5.5".into(),
+                provider: "anthropic".into(),
+                context_window: Some(200_000),
+                max_output: Some(32_000),
+                tool_call: Some(true),
+                reasoning: Some(false),
+                release_date: Some("2026-09".into()),
+                recommended_role: Some("scorer (default)".into()),
+            },
+        ],
+        ProviderKind::Openai => vec![
+            ModelInfo {
+                id: "gpt-6.2-sol".into(),
+                name: "GPT-6.2 Sol (Everyday Coding Workhorse)".into(),
+                provider: "openai".into(),
+                context_window: Some(1_050_000),
+                max_output: Some(128_000),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-11".into()),
+                recommended_role: Some("scout & scorer (default)".into()),
+            },
+            ModelInfo {
+                id: "gpt-6.3-astra".into(),
+                name: "GPT-6.3 Astra (Frontier Coding)".into(),
+                provider: "openai".into(),
+                context_window: Some(1_050_000),
+                max_output: Some(128_000),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-12".into()),
+                recommended_role: Some("deep scout".into()),
+            },
+        ],
+        ProviderKind::Openrouter => vec![
+            ModelInfo {
+                id: "anthropic/claude-sonnet-5-6".into(),
+                name: "Claude Sonnet 5.6 (via OpenRouter)".into(),
+                provider: "openrouter".into(),
+                context_window: Some(200_000),
+                max_output: Some(64_000),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-10".into()),
+                recommended_role: Some("scout (default)".into()),
+            },
+            ModelInfo {
+                id: "google/gemini-4-neon".into(),
+                name: "Gemini 4 Neon (via OpenRouter)".into(),
+                provider: "openrouter".into(),
+                context_window: Some(1_048_576),
+                max_output: Some(65_536),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-11".into()),
+                recommended_role: Some("deep scout".into()),
+            },
+            ModelInfo {
+                id: "openai/gpt-6.2-sol".into(),
+                name: "GPT-6.2 Sol (via OpenRouter)".into(),
+                provider: "openrouter".into(),
+                context_window: Some(1_050_000),
+                max_output: Some(128_000),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026-11".into()),
+                recommended_role: Some("scout".into()),
+            },
+            ModelInfo {
+                id: "anthropic/claude-haiku-5-5".into(),
+                name: "Claude Haiku 5.5 (via OpenRouter)".into(),
+                provider: "openrouter".into(),
+                context_window: Some(200_000),
+                max_output: Some(32_000),
+                tool_call: Some(true),
+                reasoning: Some(false),
+                release_date: Some("2026-09".into()),
+                recommended_role: Some("scorer (default)".into()),
+            },
+        ],
+        ProviderKind::Ollama => vec![
+            ModelInfo {
+                id: "qwen2.5-coder:14b".into(),
+                name: "Qwen 2.5 Coder 14B (Local)".into(),
+                provider: "ollama".into(),
+                context_window: Some(32_768),
+                max_output: Some(8_192),
+                tool_call: Some(true),
+                reasoning: Some(false),
+                release_date: None,
+                recommended_role: Some("default local".into()),
+            },
+            ModelInfo {
+                id: "gemma4:26b".into(),
+                name: "Gemma 4 26B (Local)".into(),
+                provider: "ollama".into(),
+                context_window: Some(128_000),
+                max_output: Some(8_192),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                release_date: Some("2026".into()),
+                recommended_role: Some("local reasoning".into()),
+            },
+        ],
+        ProviderKind::Lmstudio | ProviderKind::OpenaiCompat => vec![ModelInfo {
+            id: "local-model".into(),
+            name: "Active model loaded in local OpenAI-compatible server".into(),
+            provider: kind.as_str().into(),
+            context_window: None,
+            max_output: None,
+            tool_call: None,
+            reasoning: None,
+            release_date: None,
+            recommended_role: Some("run `issuefox models --live` to inspect loaded models".into()),
+        }],
+    }
+}
+
+/// Fetches models dynamically from `models.dev/api.json` (with 24h disk cache) or falls back to curated models.
+pub async fn list_models_from_catalog(
+    kind: ProviderKind,
+    catalog_url: &str,
+    cache_dir: Option<&Path>,
+    force_refresh: bool,
+) -> CatalogListing {
+    let Some(provider_key) = kind.models_dev_provider_id() else {
+        return CatalogListing {
+            source: CatalogSource::Curated,
+            provider: kind,
+            models: curated_models(kind),
+        };
+    };
+
+    let default_cache = user_cache_dir();
+    let cache_file = cache_dir
+        .map(|d| d.join("models.dev.json"))
+        .or_else(|| default_cache.map(|d| d.join("models.dev.json")));
+
+    // 1. Try fresh cache unless force_refresh
+    if !force_refresh
+        && let Some(ref path) = cache_file
+        && is_cache_fresh(path, Duration::from_secs(CACHE_TTL_SECS))
+        && let Ok(raw) = std::fs::read_to_string(path)
+        && let Ok(parsed) = parse_models_dev_json(&raw, kind, provider_key)
+        && !parsed.is_empty()
+    {
+        return CatalogListing {
+            source: CatalogSource::ModelsDevCache,
+            provider: kind,
+            models: parsed,
+        };
+    }
+
+    // 2. Fetch live models.dev/api.json
+    match fetch_raw_catalog(catalog_url).await {
+        Ok(raw) => {
+            if let Some(ref path) = cache_file {
+                save_cache(path, &raw);
+            }
+            match parse_models_dev_json(&raw, kind, provider_key) {
+                Ok(parsed) if !parsed.is_empty() => {
+                    return CatalogListing {
+                        source: CatalogSource::ModelsDev,
+                        provider: kind,
+                        models: parsed,
+                    };
+                }
+                Ok(_) => {
+                    debug!(provider = provider_key, "No matching models in catalog; using curated list");
+                }
+                Err(err) => {
+                    warn!("Failed to parse catalog JSON ({err}); falling back to curated models");
+                }
+            }
+        }
+        Err(err) => {
+            debug!("Dynamic catalog fetch unavailable ({err}); checking stale cache or curated list");
+            // 3. Fall back to stale cache if present
+            if let Some(ref path) = cache_file
+                && let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(parsed) = parse_models_dev_json(&raw, kind, provider_key)
+                && !parsed.is_empty()
+            {
+                return CatalogListing {
+                    source: CatalogSource::ModelsDevCache,
+                    provider: kind,
+                    models: parsed,
+                };
+            }
+        }
+    }
+
+    CatalogListing {
+        source: CatalogSource::Curated,
+        provider: kind,
+        models: curated_models(kind),
+    }
+}
+
+/// Queries the provider's own live `/models` endpoint (great for Ollama, LM Studio, or verifying API-key access).
+pub async fn list_models_live(cfg: &ProviderConfig) -> Result<CatalogListing> {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let base = cfg.resolved_base_url();
+    let base = base.trim_end_matches('/');
+    let api_key = cfg.resolve_api_key().ok().flatten();
+
+    let models = match cfg.kind.wire_protocol() {
+        WireProtocol::OpenAiCompat => {
+            let url = format!("{base}/models");
+            let mut req = client.get(&url);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("Failed to query live models at {url}"))?;
+            if !resp.status().is_success() {
+                anyhow::bail!("GET {url} returned {}", resp.status());
+            }
+            let body: Value = resp.json().await?;
+            parse_openai_models_list(&body, cfg.kind)
+        }
+        WireProtocol::Anthropic => {
+            let url = format!("{base}/v1/models");
+            let key = api_key.ok_or_else(|| {
+                anyhow::anyhow!("ANTHROPIC_API_KEY is required to query {url}")
+            })?;
+            let resp = client
+                .get(&url)
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+                .send()
+                .await
+                .with_context(|| format!("Failed to query live models at {url}"))?;
+            if !resp.status().is_success() {
+                anyhow::bail!("GET {url} returned {}", resp.status());
+            }
+            let body: Value = resp.json().await?;
+            parse_openai_models_list(&body, cfg.kind)
+        }
+        WireProtocol::Gemini => {
+            let key = api_key.ok_or_else(|| {
+                anyhow::anyhow!("GEMINI_API_KEY is required to query live Gemini/Antigravity models")
+            })?;
+            let url = format!("{base}/v1beta/models?key={key}");
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .context("Failed to query live Gemini models endpoint")?;
+            if !resp.status().is_success() {
+                anyhow::bail!("Gemini list models returned {}", resp.status());
+            }
+            let body: Value = resp.json().await?;
+            parse_gemini_models_list(&body, cfg.kind)
+        }
+    };
+
+    Ok(CatalogListing {
+        source: CatalogSource::ProviderLive,
+        provider: cfg.kind,
+        models,
+    })
+}
+
+/// Resolves `(scout_model, scorer_model)` — dynamically from `models.dev` or live local server if requested.
+pub async fn resolve_runtime_models(cfg: &ProviderConfig) -> (String, String) {
+    if !cfg.wants_dynamic_latest() {
+        return (cfg.resolved_model(), cfg.resolved_scorer_model());
+    }
+
+    // For local servers, try live /v1/models first to pick the loaded model.
+    if cfg.kind.is_local() {
+        if let Ok(live) = list_models_live(cfg).await
+            && let Some(first) = live.models.first()
+        {
+            return (first.id.clone(), first.id.clone());
+        }
+        return (cfg.resolved_model(), cfg.resolved_scorer_model());
+    }
+
+    let listing = list_models_from_catalog(cfg.kind, &cfg.catalog_url, None, false).await;
+    let scout = pick_best_dynamic_model(cfg.kind, &listing.models)
+        .unwrap_or_else(|| cfg.resolved_model());
+
+    let scorer = if let Some(ref explicit_scorer) = cfg.scorer_model
+        && !explicit_scorer.eq_ignore_ascii_case("latest")
+    {
+        explicit_scorer.clone()
+    } else {
+        cfg.resolved_scorer_model()
+    };
+
+    (scout, scorer)
+}
+
+pub fn pick_best_dynamic_model(kind: ProviderKind, models: &[ModelInfo]) -> Option<String> {
+    let mut candidates: Vec<&ModelInfo> = models
+        .iter()
+        .filter(|m| {
+            let lower = m.id.to_ascii_lowercase();
+            // Exclude non-chat models (embeddings, image/audio/tts/live-only)
+            !lower.contains("embed")
+                && !lower.contains("whisper")
+                && !lower.contains("tts")
+                && !lower.contains("dall-e")
+                && !lower.contains("imagen")
+                && !lower.contains("moderation")
+                && !lower.contains("nano-banana")
+                && m.tool_call.unwrap_or(true)
+        })
+        .collect();
+
+    if kind == ProviderKind::Antigravity {
+        // Prefer Gemini 4 Neon/Carbon/Hydrogen models when using the Antigravity preset
+        let agy: Vec<&ModelInfo> = candidates
+            .iter()
+            .copied()
+            .filter(|m| {
+                let id = m.id.to_ascii_lowercase();
+                id.contains("neon") || id.contains("carbon") || id.contains("hydrogen")
+            })
+            .collect();
+        if !agy.is_empty() {
+            candidates = agy;
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.release_date
+            .as_deref()
+            .unwrap_or("")
+            .cmp(a.release_date.as_deref().unwrap_or(""))
+            .then_with(|| {
+                b.reasoning
+                    .unwrap_or(false)
+                    .cmp(&a.reasoning.unwrap_or(false))
+            })
+            .then_with(|| {
+                b.context_window
+                    .unwrap_or(0)
+                    .cmp(&a.context_window.unwrap_or(0))
+            })
+    });
+
+    candidates.first().map(|m| m.id.clone())
+}
+
+async fn fetch_raw_catalog(url: &str) -> Result<String> {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let resp = client.get(url).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Catalog endpoint {} returned {}", url, resp.status());
+    }
+    Ok(resp.text().await?)
+}
+
+pub fn parse_models_dev_json(
+    raw: &str,
+    kind: ProviderKind,
+    provider_key: &str,
+) -> Result<Vec<ModelInfo>> {
+    let root: HashMap<String, Value> = serde_json::from_str(raw)?;
+    let Some(provider_obj) = root.get(provider_key) else {
+        return Ok(Vec::new());
+    };
+    let Some(models_map) = provider_obj.get("models").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    for (id_key, val) in models_map {
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(id_key)
+            .to_string();
+        let name = val
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&id)
+            .to_string();
+        let context_window = val
+            .pointer("/limit/context")
+            .and_then(Value::as_u64);
+        let max_output = val
+            .pointer("/limit/output")
+            .and_then(Value::as_u64);
+        let tool_call = val
+            .get("tool_call")
+            .and_then(Value::as_bool)
+            .or_else(|| val.pointer("/capabilities/tools/supported").and_then(Value::as_bool));
+        let reasoning = val
+            .get("reasoning")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                val.pointer("/capabilities/reasoning/supported")
+                    .and_then(Value::as_bool)
+            });
+        let release_date = val
+            .get("release_date")
+            .and_then(Value::as_str)
+            .map(String::from);
+
+        out.push(ModelInfo {
+            id,
+            name,
+            provider: kind.as_str().to_string(),
+            context_window,
+            max_output,
+            tool_call,
+            reasoning,
+            release_date,
+            recommended_role: None,
+        });
+    }
+
+    // For Antigravity preset, prioritize Gemini 4 / Antigravity models at the top
+    out.sort_by(|a, b| {
+        let a_prio = antigravity_rank(kind, &a.id);
+        let b_prio = antigravity_rank(kind, &b.id);
+        a_prio
+            .cmp(&b_prio)
+            .then_with(|| {
+                b.release_date
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(a.release_date.as_deref().unwrap_or(""))
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok(out)
+}
+
+fn antigravity_rank(kind: ProviderKind, id: &str) -> u8 {
+    if kind != ProviderKind::Antigravity {
+        return 1;
+    }
+    let lower = id.to_ascii_lowercase();
+    if lower.contains("neon") || lower.contains("carbon") || lower.contains("hydrogen") || lower.contains("orchestrator") {
+        0
+    } else {
+        1
+    }
+}
+
+fn parse_openai_models_list(body: &Value, kind: ProviderKind) -> Vec<ModelInfo> {
+    let mut out = Vec::new();
+    if let Some(arr) = body.get("data").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                let name = item
+                    .get("display_name")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_string();
+                let context_window = item
+                    .get("context_length")
+                    .and_then(Value::as_u64);
+                out.push(ModelInfo {
+                    id: id.to_string(),
+                    name,
+                    provider: kind.as_str().to_string(),
+                    context_window,
+                    max_output: None,
+                    tool_call: None,
+                    reasoning: None,
+                    release_date: None,
+                    recommended_role: None,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+fn parse_gemini_models_list(body: &Value, kind: ProviderKind) -> Vec<ModelInfo> {
+    let mut out = Vec::new();
+    if let Some(arr) = body.get("models").and_then(Value::as_array) {
+        for item in arr {
+            let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+            let display_name = item
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_string();
+            let context_window = item.get("inputTokenLimit").and_then(Value::as_u64);
+            let max_output = item.get("outputTokenLimit").and_then(Value::as_u64);
+            out.push(ModelInfo {
+                id: id.to_string(),
+                name: display_name,
+                provider: kind.as_str().to_string(),
+                context_window,
+                max_output,
+                tool_call: Some(true),
+                reasoning: None,
+                release_date: None,
+                recommended_role: None,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        antigravity_rank(kind, &a.id)
+            .cmp(&antigravity_rank(kind, &b.id))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+fn is_cache_fresh(path: &Path, ttl: Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .map(|age| age < ttl)
+        .unwrap_or(false)
+}
+
+fn save_cache(path: &PathBuf, content: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, content);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn fetches_and_caches_models_dev_catalog_and_picks_latest() {
+        let server = MockServer::start().await;
+        let cache_dir = tempdir().unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "google": {
+                    "id": "google",
+                    "name": "Google",
+                    "models": {
+                        "gemini-4-neon": {
+                            "id": "gemini-4-neon",
+                            "name": "Gemini 4 Neon",
+                            "tool_call": true,
+                            "reasoning": true,
+                            "release_date": "2026-11-15",
+                            "limit": { "context": 1048576, "output": 65536 }
+                        },
+                        "gemini-embedding-2": {
+                            "id": "gemini-embedding-2",
+                            "name": "Gemini Embedding 2",
+                            "tool_call": false,
+                            "release_date": "2026-12-01",
+                            "limit": { "context": 8192, "output": 0 }
+                        }
+                    }
+                },
+                "anthropic": {
+                    "id": "anthropic",
+                    "name": "Anthropic",
+                    "models": {
+                        "claude-sonnet-5-6": {
+                            "id": "claude-sonnet-5-6",
+                            "name": "Claude Sonnet 5.6",
+                            "capabilities": {
+                                "tools": { "supported": true },
+                                "reasoning": { "supported": true }
+                            },
+                            "release_date": "2026-10-20",
+                            "limit": { "context": 200000, "output": 64000 }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let url = format!("{}/api.json", server.uri());
+
+        // First call hits HTTP and populates cache
+        let first = list_models_from_catalog(
+            ProviderKind::Antigravity,
+            &url,
+            Some(cache_dir.path()),
+            false,
+        )
+        .await;
+        assert_eq!(first.source, CatalogSource::ModelsDev);
+        assert_eq!(
+            pick_best_dynamic_model(ProviderKind::Antigravity, &first.models).as_deref(),
+            Some("gemini-4-neon")
+        );
+
+        // Second call serves from local cache (wiremock expect(1) verifies zero extra HTTP calls)
+        let second = list_models_from_catalog(
+            ProviderKind::Anthropic,
+            &url,
+            Some(cache_dir.path()),
+            false,
+        )
+        .await;
+        assert_eq!(second.source, CatalogSource::ModelsDevCache);
+        assert_eq!(second.models[0].id, "claude-sonnet-5-6");
+        assert_eq!(second.models[0].tool_call, Some(true));
+    }
+
+    #[tokio::test]
+    async fn lists_live_local_ollama_models() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    { "id": "qwen2.5-coder:32b" },
+                    { "id": "gemma4:26b" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let cfg = ProviderConfig {
+            kind: ProviderKind::Ollama,
+            base_url: Some(format!("{}/v1", server.uri())),
+            ..ProviderConfig::default()
+        };
+
+        let live = list_models_live(&cfg).await.unwrap();
+        assert_eq!(live.source, CatalogSource::ProviderLive);
+        assert_eq!(live.models.len(), 2);
+        assert_eq!(live.models[0].id, "gemma4:26b");
+    }
+}
