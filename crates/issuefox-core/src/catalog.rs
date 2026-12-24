@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::config::{ProviderConfig, ProviderKind, WireProtocol, user_cache_dir};
+use crate::config::{
+    DEFAULT_CATALOG_URL, ProviderConfig, ProviderKind, WireProtocol, user_cache_dir,
+};
+use crate::llm::TokenUsage;
 
 const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 
@@ -19,6 +22,21 @@ pub enum CatalogSource {
     ModelsDev,
     ModelsDevCache,
     ProviderLive,
+}
+
+/// Per-million-token pricing in USD (matching `models.dev/api.json` `cost` fields).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModelPricing {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+}
+
+impl ModelPricing {
+    pub fn estimate_cost(&self, usage: TokenUsage) -> f64 {
+        (usage.input_tokens as f64 * self.input_per_million
+            + usage.output_tokens as f64 * self.output_per_million)
+            / 1_000_000.0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +50,8 @@ pub struct ModelInfo {
     pub reasoning: Option<bool>,
     pub release_date: Option<String>,
     pub recommended_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ModelPricing>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +75,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scout (default)".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "gemini-4-carbon".into(),
@@ -66,6 +87,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scout".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "gemini-4-hydrogen".into(),
@@ -77,6 +99,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scorer (default)".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "gemini-pro-orchestrator".into(),
@@ -88,6 +111,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scout".into()),
+                pricing: None,
             },
         ],
         ProviderKind::Gemini => vec![
@@ -101,6 +125,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scout (default)".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "gemini-4-neon".into(),
@@ -112,6 +137,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("deep scout".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "gemini-4-carbon".into(),
@@ -123,6 +149,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("deep scout".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "gemini-3.8-flash".into(),
@@ -134,6 +161,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(false),
                 release_date: Some("2026-09".into()),
                 recommended_role: Some("scorer (default)".into()),
+                pricing: None,
             },
         ],
         ProviderKind::Anthropic => vec![
@@ -147,6 +175,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-10".into()),
                 recommended_role: Some("scout (default)".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "claude-opus-5-6".into(),
@@ -158,6 +187,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-10".into()),
                 recommended_role: Some("deep scout".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "claude-fable-5-2".into(),
@@ -169,6 +199,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-09".into()),
                 recommended_role: Some("deep scout".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "claude-haiku-5-5".into(),
@@ -180,6 +211,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(false),
                 release_date: Some("2026-09".into()),
                 recommended_role: Some("scorer (default)".into()),
+                pricing: None,
             },
         ],
         ProviderKind::Openai => vec![
@@ -193,6 +225,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scout & scorer (default)".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "gpt-6.3-astra".into(),
@@ -204,6 +237,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-12".into()),
                 recommended_role: Some("deep scout".into()),
+                pricing: None,
             },
         ],
         ProviderKind::Openrouter => vec![
@@ -217,6 +251,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-10".into()),
                 recommended_role: Some("scout (default)".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "google/gemini-4-neon".into(),
@@ -228,6 +263,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("deep scout".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "openai/gpt-6.2-sol".into(),
@@ -239,6 +275,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scout".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "anthropic/claude-haiku-5-5".into(),
@@ -250,6 +287,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(false),
                 release_date: Some("2026-09".into()),
                 recommended_role: Some("scorer (default)".into()),
+                pricing: None,
             },
         ],
         ProviderKind::Ollama => vec![
@@ -263,6 +301,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(false),
                 release_date: None,
                 recommended_role: Some("default local".into()),
+                pricing: None,
             },
             ModelInfo {
                 id: "gemma4:26b".into(),
@@ -274,6 +313,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026".into()),
                 recommended_role: Some("local reasoning".into()),
+                pricing: None,
             },
         ],
         ProviderKind::Lmstudio | ProviderKind::OpenaiCompat => vec![ModelInfo {
@@ -286,6 +326,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
             reasoning: None,
             release_date: None,
             recommended_role: Some("run `issuefox models --live` to inspect loaded models".into()),
+            pricing: None,
         }],
     }
 }
@@ -305,7 +346,11 @@ pub async fn list_models_from_catalog(
         };
     };
 
-    let default_cache = user_cache_dir();
+    let default_cache = if catalog_url == DEFAULT_CATALOG_URL {
+        user_cache_dir()
+    } else {
+        None
+    };
     let cache_file = cache_dir
         .map(|d| d.join("models.dev.json"))
         .or_else(|| default_cache.map(|d| d.join("models.dev.json")));
@@ -478,6 +523,83 @@ pub async fn resolve_runtime_models(cfg: &ProviderConfig) -> (String, String) {
     (scout, scorer)
 }
 
+/// Resolves `(scout_model, scorer_model, catalog_models)` so callers can also look up
+/// per-token pricing from the resolved catalog without fetching twice.
+pub async fn resolve_runtime_models_with_catalog(
+    cfg: &ProviderConfig,
+) -> (String, String, Vec<ModelInfo>) {
+    if cfg.kind.is_local() {
+        if cfg.wants_dynamic_latest()
+            && let Ok(live) = list_models_live(cfg).await
+            && let Some(first) = live.models.first()
+        {
+            return (first.id.clone(), first.id.clone(), live.models);
+        }
+        return (
+            cfg.resolved_model(),
+            cfg.resolved_scorer_model(),
+            curated_models(cfg.kind),
+        );
+    }
+
+    let listing = list_models_from_catalog(cfg.kind, &cfg.catalog_url, None, false).await;
+
+    if !cfg.wants_dynamic_latest() {
+        return (
+            cfg.resolved_model(),
+            cfg.resolved_scorer_model(),
+            listing.models,
+        );
+    }
+
+    let scout =
+        pick_best_dynamic_model(cfg.kind, &listing.models).unwrap_or_else(|| cfg.resolved_model());
+
+    let scorer = if let Some(ref explicit_scorer) = cfg.scorer_model
+        && !explicit_scorer.eq_ignore_ascii_case("latest")
+    {
+        explicit_scorer.clone()
+    } else {
+        cfg.resolved_scorer_model()
+    };
+
+    (scout, scorer, listing.models)
+}
+
+pub fn find_model_pricing(models: &[ModelInfo], model_id: &str) -> Option<ModelPricing> {
+    models
+        .iter()
+        .find(|m| m.id == model_id)
+        .or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(model_id)))
+        .and_then(|m| m.pricing)
+}
+
+/// Estimates total USD cost across Scout and Skeptic stages using per-model catalog pricing.
+/// Returns `None` if no tokens were reported or pricing is missing for a stage with non-zero usage.
+pub fn estimate_run_cost(
+    models: &[ModelInfo],
+    scout_model: &str,
+    scout_usage: TokenUsage,
+    scorer_model: &str,
+    skeptic_usage: TokenUsage,
+) -> Option<f64> {
+    if scout_usage.is_empty() && skeptic_usage.is_empty() {
+        return None;
+    }
+
+    let mut total = 0.0;
+    if !scout_usage.is_empty() {
+        let pricing = find_model_pricing(models, scout_model)?;
+        total += pricing.estimate_cost(scout_usage);
+    }
+    if !skeptic_usage.is_empty() {
+        let pricing = find_model_pricing(models, scorer_model)?;
+        total += pricing.estimate_cost(skeptic_usage);
+    }
+
+    Some(total)
+}
+
 pub fn pick_best_dynamic_model(kind: ProviderKind, models: &[ModelInfo]) -> Option<String> {
     let mut candidates: Vec<&ModelInfo> = models
         .iter()
@@ -581,6 +703,7 @@ pub fn parse_models_dev_json(
             .get("release_date")
             .and_then(Value::as_str)
             .map(String::from);
+        let pricing = parse_model_pricing(val);
 
         out.push(ModelInfo {
             id,
@@ -592,6 +715,7 @@ pub fn parse_models_dev_json(
             reasoning,
             release_date,
             recommended_role: None,
+            pricing,
         });
     }
 
@@ -611,6 +735,18 @@ pub fn parse_models_dev_json(
     });
 
     Ok(out)
+}
+
+fn parse_model_pricing(val: &Value) -> Option<ModelPricing> {
+    let input = val.pointer("/cost/input").and_then(Value::as_f64)?;
+    let output = val.pointer("/cost/output").and_then(Value::as_f64)?;
+    if !input.is_finite() || !output.is_finite() || input < 0.0 || output < 0.0 {
+        return None;
+    }
+    Some(ModelPricing {
+        input_per_million: input,
+        output_per_million: output,
+    })
 }
 
 fn antigravity_rank(kind: ProviderKind, id: &str) -> u8 {
@@ -651,6 +787,7 @@ fn parse_openai_models_list(body: &Value, kind: ProviderKind) -> Vec<ModelInfo> 
                     reasoning: None,
                     release_date: None,
                     recommended_role: None,
+                    pricing: None,
                 });
             }
         }
@@ -684,6 +821,7 @@ fn parse_gemini_models_list(body: &Value, kind: ProviderKind) -> Vec<ModelInfo> 
                 reasoning: None,
                 release_date: None,
                 recommended_role: None,
+                pricing: None,
             });
         }
     }
@@ -763,6 +901,7 @@ mod tests {
                                 "tools": { "supported": true },
                                 "reasoning": { "supported": true }
                             },
+                            "cost": { "input": 3.0, "output": 15.0 },
                             "release_date": "2026-10-20",
                             "limit": { "context": 200000, "output": 64000 }
                         }
@@ -796,6 +935,95 @@ mod tests {
         assert_eq!(second.source, CatalogSource::ModelsDevCache);
         assert_eq!(second.models[0].id, "claude-sonnet-5-6");
         assert_eq!(second.models[0].tool_call, Some(true));
+        assert_eq!(
+            second.models[0].pricing,
+            Some(ModelPricing {
+                input_per_million: 3.0,
+                output_per_million: 15.0,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_pricing_and_estimates_multi_model_run_cost() {
+        let raw = json!({
+            "anthropic": {
+                "models": {
+                    "claude-sonnet-5-6": {
+                        "id": "claude-sonnet-5-6",
+                        "name": "Claude Sonnet 5.6",
+                        "cost": { "input": 3.0, "output": 15.0 }
+                    },
+                    "claude-haiku-5-5": {
+                        "id": "claude-haiku-5-5",
+                        "name": "Claude Haiku 5.5",
+                        "cost": { "input": 0.8, "output": 4.0 }
+                    },
+                    "unpriced-model": {
+                        "id": "unpriced-model",
+                        "name": "Unpriced"
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let models = parse_models_dev_json(&raw, ProviderKind::Anthropic, "anthropic").unwrap();
+        let scout_usage = TokenUsage {
+            input_tokens: 10_000,
+            output_tokens: 2_000,
+        };
+        let skeptic_usage = TokenUsage {
+            input_tokens: 5_000,
+            output_tokens: 1_000,
+        };
+
+        // Scout: (10_000 * 3 + 2_000 * 15) / 1e6 = 0.06
+        // Skeptic: (5_000 * 0.8 + 1_000 * 4) / 1e6 = 0.008
+        let cost = estimate_run_cost(
+            &models,
+            "claude-sonnet-5-6",
+            scout_usage,
+            "claude-haiku-5-5",
+            skeptic_usage,
+        )
+        .unwrap();
+        assert!((cost - 0.068).abs() < 1e-9);
+
+        // Unused skeptic stage does not require scorer pricing
+        let scout_only = estimate_run_cost(
+            &models,
+            "claude-sonnet-5-6",
+            scout_usage,
+            "unpriced-model",
+            TokenUsage::default(),
+        )
+        .unwrap();
+        assert!((scout_only - 0.06).abs() < 1e-9);
+
+        // Missing pricing for a used stage returns None
+        assert!(
+            estimate_run_cost(
+                &models,
+                "unpriced-model",
+                scout_usage,
+                "claude-haiku-5-5",
+                skeptic_usage,
+            )
+            .is_none()
+        );
+
+        // Zero total tokens returns None
+        assert!(
+            estimate_run_cost(
+                &models,
+                "claude-sonnet-5-6",
+                TokenUsage::default(),
+                "claude-haiku-5-5",
+                TokenUsage::default(),
+            )
+            .is_none()
+        );
     }
 
     #[tokio::test]

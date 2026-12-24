@@ -4,6 +4,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::config::CiConfig;
+use crate::llm::TokenUsage;
 use crate::scoring::{ScoredSuggestion, build_issue_labels, render_issue_body};
 use crate::tracker::{CreatedIssue, ExistingIssue, IssueTracker, NewIssueRequest};
 
@@ -19,6 +20,30 @@ pub struct ScanReport {
     pub created: Vec<CreatedIssue>,
     pub below_ci_threshold: usize,
     pub capped_by_max_create: usize,
+    #[serde(default)]
+    pub token_usage: TokenUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+}
+
+pub fn format_token_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_cost_usd(cost: f64) -> String {
+    if cost < 1.0 {
+        format!("${cost:.4}")
+    } else {
+        format!("${cost:.2}")
+    }
 }
 
 pub struct CiCreationParams<'a> {
@@ -110,7 +135,7 @@ pub fn render_markdown(report: &ScanReport) -> String {
     let mut out = String::new();
     out.push_str("## IssueFox Scan Summary\n\n");
     out.push_str(&format!(
-        "- **Scope:** {} (`{}`)\n- **Provider:** `{}` (scout: `{}`, skeptic: `{}`)\n- **Suggestions surfaced:** {}\n- **Issues created:** {}{}\n\n",
+        "- **Scope:** {} (`{}`)\n- **Provider:** `{}` (scout: `{}`, skeptic: `{}`)\n- **Suggestions surfaced:** {}\n- **Issues created:** {}{}\n",
         report.scope,
         report.head_sha,
         report.provider,
@@ -120,6 +145,21 @@ pub fn render_markdown(report: &ScanReport) -> String {
         report.created.len(),
         if report.dry_run { " *(dry-run)*" } else { "" },
     ));
+    if !report.token_usage.is_empty() {
+        out.push_str(&format!(
+            "- **Token usage:** {} input / {} output ({} total)\n",
+            format_token_count(report.token_usage.input_tokens),
+            format_token_count(report.token_usage.output_tokens),
+            format_token_count(report.token_usage.total_tokens()),
+        ));
+    }
+    if let Some(cost) = report.estimated_cost_usd {
+        out.push_str(&format!(
+            "- **Estimated cost:** {}\n",
+            format_cost_usd(cost)
+        ));
+    }
+    out.push('\n');
 
     if report.suggestions.is_empty() {
         out.push_str("_No high-signal follow-up issues found for this scope. Nice work!_\n");
@@ -309,5 +349,36 @@ mod tests {
         .unwrap();
 
         assert!(created_again.is_empty());
+    }
+
+    #[test]
+    fn renders_token_usage_and_cost_in_markdown_and_json() {
+        let report = ScanReport {
+            scope: "range HEAD~1..HEAD".into(),
+            head_sha: "abc1234".into(),
+            provider: "anthropic".into(),
+            model: "claude-sonnet-5-6".into(),
+            scorer_model: "claude-haiku-5-5".into(),
+            dry_run: true,
+            suggestions: vec![],
+            created: vec![],
+            below_ci_threshold: 0,
+            capped_by_max_create: 0,
+            token_usage: TokenUsage {
+                input_tokens: 12_500,
+                output_tokens: 1_250,
+            },
+            estimated_cost_usd: Some(0.0425),
+        };
+
+        let md = render_markdown(&report);
+        assert!(md.contains("**Token usage:** 12,500 input / 1,250 output (13,750 total)"));
+        assert!(md.contains("**Estimated cost:** $0.0425"));
+
+        let json_str = render_json(&report).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["token_usage"]["input_tokens"], 12_500);
+        assert_eq!(parsed["token_usage"]["output_tokens"], 1_250);
+        assert_eq!(parsed["estimated_cost_usd"], 0.0425);
     }
 }

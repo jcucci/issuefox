@@ -7,7 +7,9 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::llm::{CompletionRequest, CompletionResponse, LlmProvider, Role, ToolCall};
+use crate::llm::{
+    CompletionRequest, CompletionResponse, LlmProvider, Role, TokenUsage, ToolCall, send_with_retry,
+};
 
 pub struct AnthropicProvider {
     client: Client,
@@ -17,6 +19,16 @@ pub struct AnthropicProvider {
 #[derive(Debug, Deserialize)]
 struct AnthropicResponse {
     content: Vec<AnthropicBlock>,
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicUsage {
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,11 +151,7 @@ impl LlmProvider for AnthropicProvider {
             payload["tools"] = Value::Array(tools);
         }
 
-        let resp = self
-            .client
-            .post(&url)
-            .json(&payload)
-            .send()
+        let resp = send_with_retry(self.name(), || self.client.post(&url).json(&payload))
             .await
             .context("Anthropic HTTP request failed")?;
 
@@ -174,9 +182,21 @@ impl LlmProvider for AnthropicProvider {
             }
         }
 
+        let usage = parsed.usage.and_then(|u| {
+            if u.input_tokens.is_none() && u.output_tokens.is_none() {
+                None
+            } else {
+                Some(TokenUsage {
+                    input_tokens: u.input_tokens.unwrap_or(0),
+                    output_tokens: u.output_tokens.unwrap_or(0),
+                })
+            }
+        });
+
         Ok(CompletionResponse {
             content: text_parts.join("\n"),
             tool_calls,
+            usage,
         })
     }
 
@@ -203,7 +223,11 @@ mod tests {
                 "content": [
                     { "type": "text", "text": "Checking file..." },
                     { "type": "tool_use", "id": "tu_1", "name": "read_file", "input": { "path": "Cargo.toml" } }
-                ]
+                ],
+                "usage": {
+                    "input_tokens": 512,
+                    "output_tokens": 88
+                }
             })))
             .mount(&server)
             .await;
@@ -225,5 +249,61 @@ mod tests {
         assert_eq!(resp.tool_calls.len(), 1);
         assert_eq!(resp.tool_calls[0].id, "tu_1");
         assert_eq!(resp.tool_calls[0].arguments["path"], "Cargo.toml");
+        assert_eq!(
+            resp.usage,
+            Some(TokenUsage {
+                input_tokens: 512,
+                output_tokens: 88,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_on_429_and_parses_usage() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "0")
+                    .set_body_string("rate limited"),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [{ "type": "text", "text": "ok" }],
+                "usage": { "input_tokens": 200, "output_tokens": 40 }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = AnthropicProvider::new(server.uri(), "test-key".into(), 30).unwrap();
+        let resp = provider
+            .complete(&CompletionRequest {
+                model: "claude-sonnet-5-6".into(),
+                messages: vec![Message::user("hi")],
+                tools: vec![],
+                temperature: 0.1,
+                max_tokens: 256,
+                json_mode: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content, "ok");
+        assert_eq!(
+            resp.usage,
+            Some(TokenUsage {
+                input_tokens: 200,
+                output_tokens: 40,
+            })
+        );
     }
 }

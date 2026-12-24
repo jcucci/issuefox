@@ -11,7 +11,8 @@ use tracing_subscriber::EnvFilter;
 use cli::{Cli, Commands, DismissalsAction, ModelsArgs, OutputFormat, ScanArgs};
 use issuefox_core::catalog::{CatalogSource, list_models_from_catalog, list_models_live};
 use issuefox_core::ci::{
-    CiCreationParams, ScanReport, render_json, render_markdown, run_ci_creation,
+    CiCreationParams, ScanReport, format_cost_usd, format_token_count, render_json,
+    render_markdown, run_ci_creation,
 };
 use issuefox_core::config::{Config, DEFAULT_CATALOG_URL, ProviderConfig, ProviderKind};
 use issuefox_core::git::{ScopeSelection, detect_github_repo, repo_root};
@@ -156,10 +157,11 @@ async fn handle_models(args: ModelsArgs) -> Result<()> {
             continue;
         }
         println!(
-            "  {:<34} {:<10} {:<8} {}",
+            "  {:<34} {:<10} {:<8} {:<16} {}",
             "MODEL ID".bold(),
             "CONTEXT".bold(),
             "TOOLS".bold(),
+            "COST (/1M)".bold(),
             "NOTES".bold()
         );
         for m in listing.models.iter().take(args.limit) {
@@ -172,12 +174,17 @@ async fn handle_models(args: ModelsArgs) -> Result<()> {
                 Some(false) => "no",
                 None => "?",
             };
+            let cost = m
+                .pricing
+                .map(|p| format!("${:.2}/${:.2}", p.input_per_million, p.output_per_million))
+                .unwrap_or_else(|| "-".into());
             let note = m.recommended_role.as_deref().unwrap_or(&m.name);
             println!(
-                "  {:<34} {:<10} {:<8} {}",
+                "  {:<34} {:<10} {:<8} {:<16} {}",
                 m.id,
                 ctx.dimmed(),
                 tools,
+                cost.dimmed(),
                 note.dimmed()
             );
         }
@@ -337,7 +344,24 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                         model.cyan()
                     );
                 }
-                ProgressEvent::Completed { .. } => {}
+                ProgressEvent::Completed {
+                    token_usage,
+                    estimated_cost_usd,
+                    ..
+                } => {
+                    if !args.ci && !token_usage.is_empty() {
+                        let cost_part = estimated_cost_usd
+                            .map(|c| format!(" | Est. cost: {}", format_cost_usd(c).green()))
+                            .unwrap_or_default();
+                        eprintln!(
+                            "   Tokens: {} in / {} out ({} total){}",
+                            format_token_count(token_usage.input_tokens),
+                            format_token_count(token_usage.output_tokens),
+                            format_token_count(token_usage.total_tokens()),
+                            cost_part
+                        );
+                    }
+                }
             }
         },
     )
@@ -380,6 +404,8 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
             created,
             below_ci_threshold,
             capped_by_max_create,
+            token_usage: pipeline_out.token_usage,
+            estimated_cost_usd: pipeline_out.estimated_cost_usd,
         };
 
         match format {

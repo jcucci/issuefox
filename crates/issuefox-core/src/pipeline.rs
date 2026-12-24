@@ -4,13 +4,36 @@ use anyhow::Result;
 
 use crate::agent::scout::{ScoutParams, run_scout};
 use crate::agent::skeptic::run_skeptic;
-use crate::catalog::resolve_runtime_models;
+use crate::catalog::{
+    ModelInfo, estimate_run_cost, list_models_from_catalog, resolve_runtime_models_with_catalog,
+};
 use crate::config::Config;
 use crate::git::{CodeScope, ScopeSelection, collect_scope};
-use crate::llm::build_provider;
+use crate::llm::{TokenUsage, build_provider};
 use crate::scoring::{FilterOptions, ScoredSuggestion, combine_and_filter};
 use crate::state::DismissalStore;
 use crate::tracker::{ExistingIssue, FetchIssuesOptions, IssueTracker};
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn join(mut self) -> Option<T> {
+        let handle = self.0.take()?;
+        handle.await.ok()
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 /// Structured lifecycle events emitted by `run_scan_pipeline` so any frontend
 /// (CLI, TUI, MCP server, CI runner) can render progress in its own way.
@@ -40,6 +63,8 @@ pub enum ProgressEvent {
     },
     Completed {
         suggestion_count: usize,
+        token_usage: TokenUsage,
+        estimated_cost_usd: Option<f64>,
     },
 }
 
@@ -58,6 +83,10 @@ pub struct ScanPipelineOutput {
     pub existing_issues: Vec<ExistingIssue>,
     pub dismissals: DismissalStore,
     pub suggestions: Vec<ScoredSuggestion>,
+    pub token_usage: TokenUsage,
+    pub scout_usage: TokenUsage,
+    pub skeptic_usage: TokenUsage,
+    pub estimated_cost_usd: Option<f64>,
     pub empty_scope: bool,
 }
 
@@ -99,16 +128,44 @@ where
             existing_issues: Vec::new(),
             dismissals,
             suggestions: Vec::new(),
+            token_usage: TokenUsage::default(),
+            scout_usage: TokenUsage::default(),
+            skeptic_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
             empty_scope: true,
         });
     }
 
-    let (scout_model, scorer_model) = resolve_runtime_models(&cfg.provider).await;
+    let (scout_model, scorer_model, resolved_catalog) = if cfg.provider.wants_dynamic_latest() {
+        let (scout, scorer, models) = resolve_runtime_models_with_catalog(&cfg.provider).await;
+        (scout, scorer, Some(models))
+    } else {
+        (
+            cfg.provider.resolved_model(),
+            cfg.provider.resolved_scorer_model(),
+            None,
+        )
+    };
     on_progress(ProgressEvent::ModelsResolved {
         provider: cfg.provider.kind.as_str().to_string(),
         scout_model: scout_model.clone(),
         scorer_model: scorer_model.clone(),
     });
+
+    // When models were statically configured, fetch pricing catalog in the background so it
+    // overlaps with issue fetching and LLM calls instead of blocking Stage 1 startup.
+    let background_catalog: Option<AbortOnDrop<Vec<ModelInfo>>> =
+        if resolved_catalog.is_none() && cfg.provider.kind.models_dev_provider_id().is_some() {
+            let kind = cfg.provider.kind;
+            let catalog_url = cfg.provider.catalog_url.clone();
+            Some(AbortOnDrop::new(tokio::spawn(async move {
+                list_models_from_catalog(kind, &catalog_url, None, false)
+                    .await
+                    .models
+            })))
+        } else {
+            None
+        };
 
     let existing_issues = if opts.fetch_existing_issues
         && let Some(tracker) = opts.tracker
@@ -143,7 +200,7 @@ where
     on_progress(ProgressEvent::RunningScout {
         model: scout_model.clone(),
     });
-    let candidates = run_scout(
+    let scout_out = run_scout(
         provider.as_ref(),
         &ScoutParams {
             repo_root: opts.repo_root,
@@ -161,20 +218,39 @@ where
 
     on_progress(ProgressEvent::RunningSkeptic {
         model: scorer_model.clone(),
-        candidate_count: candidates.len(),
+        candidate_count: scout_out.candidates.len(),
     });
-    let ratings = run_skeptic(
+    let skeptic_out = run_skeptic(
         provider.as_ref(),
         &scorer_model,
-        &candidates,
+        &scout_out.candidates,
         &existing_issues,
         &dismissals,
     )
     .await?;
 
+    let token_usage = scout_out.usage + skeptic_out.usage;
+    let catalog_models = if token_usage.is_empty() {
+        drop(background_catalog);
+        Vec::new()
+    } else if let Some(models) = resolved_catalog {
+        models
+    } else if let Some(task) = background_catalog {
+        task.join().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let estimated_cost_usd = estimate_run_cost(
+        &catalog_models,
+        &scout_model,
+        scout_out.usage,
+        &scorer_model,
+        skeptic_out.usage,
+    );
+
     let suggestions = combine_and_filter(
-        candidates,
-        ratings,
+        scout_out.candidates,
+        skeptic_out.ratings,
         &existing_issues,
         &dismissals,
         &FilterOptions {
@@ -187,6 +263,8 @@ where
 
     on_progress(ProgressEvent::Completed {
         suggestion_count: suggestions.len(),
+        token_usage,
+        estimated_cost_usd,
     });
 
     Ok(ScanPipelineOutput {
@@ -196,6 +274,10 @@ where
         existing_issues,
         dismissals,
         suggestions,
+        token_usage,
+        scout_usage: scout_out.usage,
+        skeptic_usage: skeptic_out.usage,
+        estimated_cost_usd,
         empty_scope: false,
     })
 }

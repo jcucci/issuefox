@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::git::truncate_str;
-use crate::llm::{CompletionRequest, LlmProvider, Message, extract_json_payload};
+use crate::llm::{CompletionRequest, LlmProvider, Message, TokenUsage, extract_json_payload};
 use crate::scoring::{CandidateIssue, SkepticRating};
 use crate::state::DismissalStore;
 use crate::tracker::ExistingIssue;
@@ -13,15 +13,23 @@ struct SkepticOutput {
     ratings: Vec<SkepticRating>,
 }
 
+pub struct SkepticResult {
+    pub ratings: Vec<SkepticRating>,
+    pub usage: TokenUsage,
+}
+
 pub async fn run_skeptic(
     provider: &dyn LlmProvider,
     model: &str,
     candidates: &[CandidateIssue],
     issues: &[ExistingIssue],
     dismissals: &DismissalStore,
-) -> Result<Vec<SkepticRating>> {
+) -> Result<SkepticResult> {
     if candidates.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SkepticResult {
+            ratings: Vec::new(),
+            usage: TokenUsage::default(),
+        });
     }
 
     let system_prompt = build_skeptic_system_prompt();
@@ -49,7 +57,10 @@ pub async fn run_skeptic(
         )
     })?;
 
-    Ok(parsed.ratings)
+    Ok(SkepticResult {
+        ratings: parsed.ratings,
+        usage: resp.usage.unwrap_or_default(),
+    })
 }
 
 fn build_skeptic_system_prompt() -> String {
