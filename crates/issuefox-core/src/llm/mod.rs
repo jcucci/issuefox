@@ -2,14 +2,24 @@ pub mod anthropic;
 pub mod gemini;
 pub mod openai;
 
+use std::ops::{Add, AddAssign};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use chrono::Utc;
+use reqwest::StatusCode;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::warn;
 
 use crate::config::{ProviderConfig, ProviderKind, WireProtocol};
+
+pub(crate) const LLM_MAX_RETRIES: u32 = 3;
+pub(crate) const LLM_BASE_BACKOFF: Duration = Duration::from_secs(1);
+pub(crate) const LLM_MAX_BACKOFF: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -102,10 +112,99 @@ pub struct CompletionRequest {
     pub json_mode: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0
+    }
+}
+
+impl Add for TokenUsage {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        Self {
+            input_tokens: self.input_tokens.saturating_add(rhs.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(rhs.output_tokens),
+        }
+    }
+}
+
+impl AddAssign for TokenUsage {
+    fn add_assign(&mut self, rhs: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(rhs.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompletionResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+    pub usage: Option<TokenUsage>,
+}
+
+pub(crate) fn retry_delay(
+    headers: &HeaderMap,
+    attempt: u32,
+    base_delay: Duration,
+    max_delay: Duration,
+) -> Duration {
+    if let Some(raw) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if let Ok(secs) = trimmed.parse::<u64>() {
+            return Duration::from_secs(secs).min(max_delay);
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+            let delta = dt.signed_duration_since(Utc::now());
+            let secs = delta.num_seconds().max(0) as u64;
+            return Duration::from_secs(secs).min(max_delay);
+        }
+    }
+
+    let multiplier = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
+    base_delay.saturating_mul(multiplier).min(max_delay)
+}
+
+pub(crate) async fn send_with_retry<F>(
+    provider_name: &str,
+    build_req: F,
+) -> std::result::Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let mut attempt = 0u32;
+    loop {
+        let resp = build_req().send().await?;
+        let status = resp.status();
+        let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+
+        if !retryable || attempt >= LLM_MAX_RETRIES {
+            return Ok(resp);
+        }
+
+        let delay = retry_delay(resp.headers(), attempt, LLM_BASE_BACKOFF, LLM_MAX_BACKOFF);
+        drop(resp);
+        attempt += 1;
+        warn!(
+            provider = provider_name,
+            status = %status,
+            attempt,
+            max_retries = LLM_MAX_RETRIES,
+            delay_ms = delay.as_millis() as u64,
+            "Transient LLM HTTP error; retrying after backoff"
+        );
+        tokio::time::sleep(delay).await;
+    }
 }
 
 #[async_trait]
@@ -189,5 +288,52 @@ mod tests {
 
         let prose = "Sure! {\"ok\": true} done.";
         assert_eq!(extract_json_payload(prose), "{\"ok\": true}");
+    }
+
+    #[test]
+    fn token_usage_aggregates_and_reports_totals() {
+        let mut total = TokenUsage::default();
+        assert!(total.is_empty());
+
+        total += TokenUsage {
+            input_tokens: 120,
+            output_tokens: 30,
+        };
+        total += TokenUsage {
+            input_tokens: 80,
+            output_tokens: 20,
+        };
+
+        assert!(!total.is_empty());
+        assert_eq!(total.input_tokens, 200);
+        assert_eq!(total.output_tokens, 50);
+        assert_eq!(total.total_tokens(), 250);
+    }
+
+    #[test]
+    fn retry_delay_respects_retry_after_and_exponential_backoff() {
+        let base = Duration::from_secs(1);
+        let max = Duration::from_secs(10);
+
+        let empty = HeaderMap::new();
+        assert_eq!(retry_delay(&empty, 0, base, max), Duration::from_secs(1));
+        assert_eq!(retry_delay(&empty, 1, base, max), Duration::from_secs(2));
+        assert_eq!(retry_delay(&empty, 2, base, max), Duration::from_secs(4));
+        assert_eq!(retry_delay(&empty, 5, base, max), Duration::from_secs(10));
+
+        let mut with_header = HeaderMap::new();
+        with_header.insert(RETRY_AFTER, "3".parse().unwrap());
+        assert_eq!(
+            retry_delay(&with_header, 0, base, max),
+            Duration::from_secs(3)
+        );
+
+        let mut capped = HeaderMap::new();
+        capped.insert(RETRY_AFTER, "60".parse().unwrap());
+        assert_eq!(retry_delay(&capped, 0, base, max), Duration::from_secs(10));
+
+        let mut invalid = HeaderMap::new();
+        invalid.insert(RETRY_AFTER, "not-a-number".parse().unwrap());
+        assert_eq!(retry_delay(&invalid, 1, base, max), Duration::from_secs(2));
     }
 }

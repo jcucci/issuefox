@@ -6,7 +6,7 @@ use inquire::Select;
 use owo_colors::OwoColorize;
 use tempfile::Builder;
 
-use issuefox_core::ci::ScanReport;
+use issuefox_core::ci::{ScanReport, format_cost_usd, format_token_count};
 use issuefox_core::scoring::{Quadrant, ScoredSuggestion, build_issue_labels, render_issue_body};
 use issuefox_core::state::DismissalStore;
 use issuefox_core::tracker::{CreatedIssue, IssueTracker, NewIssueRequest};
@@ -97,20 +97,38 @@ pub fn render_tty_report(report: &ScanReport) {
             "No high-signal follow-up issues found for {}.",
             report.scope
         );
-        return;
-    }
-    for (idx, s) in report.suggestions.iter().enumerate() {
-        print_suggestion_card(idx, report.suggestions.len(), s);
-    }
-    if !report.created.is_empty() {
-        println!(
-            "Created {} issue(s){}:",
-            report.created.len(),
-            if report.dry_run { " (dry-run)" } else { "" }
-        );
-        for c in &report.created {
-            println!("  • #{}: {} ({})", c.number, c.title, c.html_url);
+    } else {
+        for (idx, s) in report.suggestions.iter().enumerate() {
+            print_suggestion_card(idx, report.suggestions.len(), s);
         }
+        if !report.created.is_empty() {
+            println!(
+                "Created {} issue(s){}:",
+                report.created.len(),
+                if report.dry_run { " (dry-run)" } else { "" }
+            );
+            for c in &report.created {
+                println!("  • #{}: {} ({})", c.number, c.title, c.html_url);
+            }
+        }
+    }
+
+    if !report.token_usage.is_empty() {
+        let cost_part = report
+            .estimated_cost_usd
+            .map(|c| format!(" | Est. cost: {}", format_cost_usd(c)))
+            .unwrap_or_default();
+        println!(
+            "{}",
+            format!(
+                "Tokens: {} in / {} out ({} total){}",
+                format_token_count(report.token_usage.input_tokens),
+                format_token_count(report.token_usage.output_tokens),
+                format_token_count(report.token_usage.total_tokens()),
+                cost_part
+            )
+            .dimmed()
+        );
     }
 }
 

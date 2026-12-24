@@ -6,7 +6,7 @@ use tracing::{debug, info};
 
 use crate::agent::tools::RepoToolbox;
 use crate::git::{CodeScope, truncate_str};
-use crate::llm::{CompletionRequest, LlmProvider, Message, extract_json_payload};
+use crate::llm::{CompletionRequest, LlmProvider, Message, TokenUsage, extract_json_payload};
 use crate::scoring::CandidateIssue;
 use crate::state::DismissalStore;
 use crate::tracker::ExistingIssue;
@@ -29,10 +29,15 @@ pub struct ScoutParams<'a> {
     pub max_candidates: usize,
 }
 
+pub struct ScoutResult {
+    pub candidates: Vec<CandidateIssue>,
+    pub usage: TokenUsage,
+}
+
 pub async fn run_scout(
     provider: &dyn LlmProvider,
     params: &ScoutParams<'_>,
-) -> Result<Vec<CandidateIssue>> {
+) -> Result<ScoutResult> {
     let toolbox = RepoToolbox::new(params.repo_root, params.issues);
     let system_prompt = build_scout_system_prompt(params.focus, params.max_candidates);
     let user_prompt = build_scout_user_prompt(params.scope, params.issues, params.dismissals);
@@ -45,6 +50,7 @@ pub async fn run_scout(
     };
 
     let mut turns_used = 0usize;
+    let mut total_usage = TokenUsage::default();
     loop {
         let allow_tools = !tools.is_empty() && turns_used < params.max_tool_turns;
         let req = CompletionRequest {
@@ -64,6 +70,9 @@ pub async fn run_scout(
             .complete(&req)
             .await
             .context("Stage 1 (Scout) LLM call failed")?;
+        if let Some(usage) = resp.usage {
+            total_usage += usage;
+        }
 
         if allow_tools && !resp.tool_calls.is_empty() {
             turns_used += 1;
@@ -94,7 +103,10 @@ pub async fn run_scout(
             )
         })?;
 
-        return Ok(parsed.candidates);
+        return Ok(ScoutResult {
+            candidates: parsed.candidates,
+            usage: total_usage,
+        });
     }
 }
 
