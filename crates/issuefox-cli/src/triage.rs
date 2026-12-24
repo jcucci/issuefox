@@ -93,7 +93,10 @@ pub fn print_suggestion_card(index: usize, total: usize, s: &ScoredSuggestion) {
 
 pub fn render_tty_report(report: &ScanReport) {
     if report.suggestions.is_empty() {
-        println!("No high-signal follow-up issues found for {}.", report.scope);
+        println!(
+            "No high-signal follow-up issues found for {}.",
+            report.scope
+        );
         return;
     }
     for (idx, s) in report.suggestions.iter().enumerate() {

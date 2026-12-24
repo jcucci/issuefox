@@ -194,7 +194,10 @@ pub fn combine_and_filter(
         }
 
         let fp = compute_fingerprint(&cand.category, &cand.title, &cand.evidence);
-        if existing_fps.contains(fp.as_str()) || dismissals.is_dismissed(&fp) || !seen_fps.insert(fp.clone()) {
+        if existing_fps.contains(fp.as_str())
+            || dismissals.is_dismissed(&fp)
+            || !seen_fps.insert(fp.clone())
+        {
             continue;
         }
 
@@ -225,7 +228,11 @@ pub fn combine_and_filter(
     scored
 }
 
-pub fn render_issue_body(suggestion: &ScoredSuggestion, head_sha: &str, scope_label: &str) -> String {
+pub fn render_issue_body(
+    suggestion: &ScoredSuggestion,
+    head_sha: &str,
+    scope_label: &str,
+) -> String {
     let mut out = String::new();
     out.push_str("## Summary\n\n");
     out.push_str(&suggestion.summary);
@@ -269,7 +276,11 @@ pub fn render_issue_body(suggestion: &ScoredSuggestion, head_sha: &str, scope_la
 
 pub fn build_issue_labels(base_labels: &[String], suggestion: &ScoredSuggestion) -> Vec<String> {
     let mut labels = base_labels.to_vec();
-    if !suggestion.category.is_empty() && !labels.iter().any(|l| l.eq_ignore_ascii_case(&suggestion.category)) {
+    if !suggestion.category.is_empty()
+        && !labels
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&suggestion.category))
+    {
         labels.push(suggestion.category.clone());
     }
     labels

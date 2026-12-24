@@ -9,7 +9,9 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::scoring::extract_fingerprint_marker;
-use crate::tracker::{CreatedIssue, ExistingIssue, FetchIssuesOptions, IssueTracker, NewIssueRequest};
+use crate::tracker::{
+    CreatedIssue, ExistingIssue, FetchIssuesOptions, IssueTracker, NewIssueRequest,
+};
 
 pub struct GitHubTracker {
     client: Client,
@@ -50,7 +52,11 @@ struct GhCreatedIssueResponse {
 }
 
 impl GitHubTracker {
-    pub fn new(api_base_url: impl Into<String>, repo_slug: impl Into<String>, token: Option<String>) -> Result<Self> {
+    pub fn new(
+        api_base_url: impl Into<String>,
+        repo_slug: impl Into<String>,
+        token: Option<String>,
+    ) -> Result<Self> {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static("issuefox-cli/0.1"));
         headers.insert(
@@ -177,10 +183,12 @@ impl GitHubTracker {
     {
         let mut attempt = 0u32;
         loop {
-            let resp = build_req().send().await.context("GitHub HTTP request failed")?;
+            let resp = build_req()
+                .send()
+                .await
+                .context("GitHub HTTP request failed")?;
             let status = resp.status();
-            let retryable =
-                status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+            let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
 
             if !retryable || attempt >= 3 {
                 return Ok(resp);
@@ -210,9 +218,7 @@ impl IssueTracker for GitHubTracker {
             let since = (Utc::now() - ChronoDuration::days(opts.include_closed_days as i64))
                 .format("%Y-%m-%dT%H:%M:%SZ")
                 .to_string();
-            let closed = self
-                .fetch_state_pages("closed", Some(&since), 100)
-                .await?;
+            let closed = self.fetch_state_pages("closed", Some(&since), 100).await?;
             issues.extend(closed);
         }
 

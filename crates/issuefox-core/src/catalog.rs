@@ -340,7 +340,10 @@ pub async fn list_models_from_catalog(
                     };
                 }
                 Ok(_) => {
-                    debug!(provider = provider_key, "No matching models in catalog; using curated list");
+                    debug!(
+                        provider = provider_key,
+                        "No matching models in catalog; using curated list"
+                    );
                 }
                 Err(err) => {
                     warn!("Failed to parse catalog JSON ({err}); falling back to curated models");
@@ -348,7 +351,9 @@ pub async fn list_models_from_catalog(
             }
         }
         Err(err) => {
-            debug!("Dynamic catalog fetch unavailable ({err}); checking stale cache or curated list");
+            debug!(
+                "Dynamic catalog fetch unavailable ({err}); checking stale cache or curated list"
+            );
             // 3. Fall back to stale cache if present
             if let Some(ref path) = cache_file
                 && let Ok(raw) = std::fs::read_to_string(path)
@@ -400,9 +405,8 @@ pub async fn list_models_live(cfg: &ProviderConfig) -> Result<CatalogListing> {
         }
         WireProtocol::Anthropic => {
             let url = format!("{base}/v1/models");
-            let key = api_key.ok_or_else(|| {
-                anyhow::anyhow!("ANTHROPIC_API_KEY is required to query {url}")
-            })?;
+            let key = api_key
+                .ok_or_else(|| anyhow::anyhow!("ANTHROPIC_API_KEY is required to query {url}"))?;
             let resp = client
                 .get(&url)
                 .header("x-api-key", key)
@@ -418,7 +422,9 @@ pub async fn list_models_live(cfg: &ProviderConfig) -> Result<CatalogListing> {
         }
         WireProtocol::Gemini => {
             let key = api_key.ok_or_else(|| {
-                anyhow::anyhow!("GEMINI_API_KEY is required to query live Gemini/Antigravity models")
+                anyhow::anyhow!(
+                    "GEMINI_API_KEY is required to query live Gemini/Antigravity models"
+                )
             })?;
             let url = format!("{base}/v1beta/models?key={key}");
             let resp = client
@@ -458,8 +464,8 @@ pub async fn resolve_runtime_models(cfg: &ProviderConfig) -> (String, String) {
     }
 
     let listing = list_models_from_catalog(cfg.kind, &cfg.catalog_url, None, false).await;
-    let scout = pick_best_dynamic_model(cfg.kind, &listing.models)
-        .unwrap_or_else(|| cfg.resolved_model());
+    let scout =
+        pick_best_dynamic_model(cfg.kind, &listing.models).unwrap_or_else(|| cfg.resolved_model());
 
     let scorer = if let Some(ref explicit_scorer) = cfg.scorer_model
         && !explicit_scorer.eq_ignore_ascii_case("latest")
@@ -561,23 +567,16 @@ pub fn parse_models_dev_json(
             .and_then(Value::as_str)
             .unwrap_or(&id)
             .to_string();
-        let context_window = val
-            .pointer("/limit/context")
-            .and_then(Value::as_u64);
-        let max_output = val
-            .pointer("/limit/output")
-            .and_then(Value::as_u64);
-        let tool_call = val
-            .get("tool_call")
-            .and_then(Value::as_bool)
-            .or_else(|| val.pointer("/capabilities/tools/supported").and_then(Value::as_bool));
-        let reasoning = val
-            .get("reasoning")
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                val.pointer("/capabilities/reasoning/supported")
-                    .and_then(Value::as_bool)
-            });
+        let context_window = val.pointer("/limit/context").and_then(Value::as_u64);
+        let max_output = val.pointer("/limit/output").and_then(Value::as_u64);
+        let tool_call = val.get("tool_call").and_then(Value::as_bool).or_else(|| {
+            val.pointer("/capabilities/tools/supported")
+                .and_then(Value::as_bool)
+        });
+        let reasoning = val.get("reasoning").and_then(Value::as_bool).or_else(|| {
+            val.pointer("/capabilities/reasoning/supported")
+                .and_then(Value::as_bool)
+        });
         let release_date = val
             .get("release_date")
             .and_then(Value::as_str)
@@ -619,7 +618,11 @@ fn antigravity_rank(kind: ProviderKind, id: &str) -> u8 {
         return 1;
     }
     let lower = id.to_ascii_lowercase();
-    if lower.contains("neon") || lower.contains("carbon") || lower.contains("hydrogen") || lower.contains("orchestrator") {
+    if lower.contains("neon")
+        || lower.contains("carbon")
+        || lower.contains("hydrogen")
+        || lower.contains("orchestrator")
+    {
         0
     } else {
         1
@@ -637,9 +640,7 @@ fn parse_openai_models_list(body: &Value, kind: ProviderKind) -> Vec<ModelInfo> 
                     .and_then(Value::as_str)
                     .unwrap_or(id)
                     .to_string();
-                let context_window = item
-                    .get("context_length")
-                    .and_then(Value::as_u64);
+                let context_window = item.get("context_length").and_then(Value::as_u64);
                 out.push(ModelInfo {
                     id: id.to_string(),
                     name,
@@ -789,13 +790,9 @@ mod tests {
         );
 
         // Second call serves from local cache (wiremock expect(1) verifies zero extra HTTP calls)
-        let second = list_models_from_catalog(
-            ProviderKind::Anthropic,
-            &url,
-            Some(cache_dir.path()),
-            false,
-        )
-        .await;
+        let second =
+            list_models_from_catalog(ProviderKind::Anthropic, &url, Some(cache_dir.path()), false)
+                .await;
         assert_eq!(second.source, CatalogSource::ModelsDevCache);
         assert_eq!(second.models[0].id, "claude-sonnet-5-6");
         assert_eq!(second.models[0].tool_call, Some(true));

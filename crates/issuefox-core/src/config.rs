@@ -720,7 +720,10 @@ max_create = 2
         let cfg = Config::load(dir.path(), Some(&cfg_path)).unwrap();
         assert_eq!(cfg.provider.kind, ProviderKind::Ollama);
         assert_eq!(cfg.provider.resolved_model(), "qwen2.5-coder:32b");
-        assert_eq!(cfg.provider.resolved_base_url(), "http://localhost:11434/v1");
+        assert_eq!(
+            cfg.provider.resolved_base_url(),
+            "http://localhost:11434/v1"
+        );
         assert!(!cfg.provider.supports_tools);
         assert!(!cfg.provider.kind.requires_api_key());
         assert_eq!(cfg.ci.max_create, 2);
@@ -740,9 +743,15 @@ max_create = 2
     #[test]
     fn provider_defaults_reflect_latest_2026_models() {
         assert_eq!(ProviderKind::Antigravity.default_model(), "gemini-4-neon");
-        assert_eq!(ProviderKind::Antigravity.default_scorer_model(), "gemini-4-hydrogen");
+        assert_eq!(
+            ProviderKind::Antigravity.default_scorer_model(),
+            "gemini-4-hydrogen"
+        );
         assert_eq!(ProviderKind::Anthropic.default_model(), "claude-sonnet-5-6");
-        assert_eq!(ProviderKind::Anthropic.default_scorer_model(), "claude-haiku-5-5");
+        assert_eq!(
+            ProviderKind::Anthropic.default_scorer_model(),
+            "claude-haiku-5-5"
+        );
         assert_eq!(ProviderKind::Openai.default_model(), "gpt-6.2-sol");
     }
 }

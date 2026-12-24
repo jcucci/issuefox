@@ -93,10 +93,14 @@ impl<'a> RepoToolbox<'a> {
             .map_err(|e| format!("Cannot access '{trimmed}': {e}"))?;
 
         if !canonical.starts_with(&self.repo_root) {
-            return Err(format!("Access denied: '{trimmed}' escapes repository root"));
+            return Err(format!(
+                "Access denied: '{trimmed}' escapes repository root"
+            ));
         }
         if is_secret_path(&canonical) {
-            return Err(format!("Access denied: '{trimmed}' is a protected secret file"));
+            return Err(format!(
+                "Access denied: '{trimmed}' is a protected secret file"
+            ));
         }
         Ok(canonical)
     }
@@ -136,11 +140,17 @@ impl<'a> RepoToolbox<'a> {
         let text = redact_secrets(&String::from_utf8_lossy(&bytes));
         let lines: Vec<&str> = text.lines().collect();
         if start > lines.len() {
-            return format!("File '{rel}' has {} lines; start_line {start} is out of range", lines.len());
+            return format!(
+                "File '{rel}' has {} lines; start_line {start} is out of range",
+                lines.len()
+            );
         }
 
         let slice_end = end.min(lines.len());
-        let mut out = format!("File: {rel} (lines {start}-{slice_end} of {})\n", lines.len());
+        let mut out = format!(
+            "File: {rel} (lines {start}-{slice_end} of {})\n",
+            lines.len()
+        );
         for (idx, line) in lines[start - 1..slice_end].iter().enumerate() {
             out.push_str(&format!("{:>4} | {line}\n", start + idx));
         }
@@ -173,7 +183,9 @@ impl<'a> RepoToolbox<'a> {
             if is_secret_path(p) {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(p) else { continue };
+            let Ok(bytes) = std::fs::read(p) else {
+                continue;
+            };
             if bytes.len() > 512_000 || bytes.iter().take(512).any(|&b| b == 0) {
                 continue;
             }
