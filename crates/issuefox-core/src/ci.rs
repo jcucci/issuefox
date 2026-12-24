@@ -1,12 +1,21 @@
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use anyhow::Result;
+use regex::Regex;
 use serde::Serialize;
 
 use crate::config::CiConfig;
 use crate::llm::TokenUsage;
 use crate::scoring::{ScoredSuggestion, build_issue_labels, render_issue_body};
-use crate::tracker::{CreatedIssue, ExistingIssue, IssueTracker, NewIssueRequest};
+use crate::tracker::{
+    CreatedIssue, ExistingIssue, IssueTracker, NewIssueRequest, PR_COMMENT_MARKER, PrComment,
+};
+
+pub const MAX_PR_COMMENT_CHARS: usize = 65_536;
+
+static CLOSING_DETAILS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</details\s*>").expect("valid regex"));
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanReport {
@@ -166,26 +175,7 @@ pub fn render_markdown(report: &ScanReport) -> String {
         return out;
     }
 
-    out.push_str("| # | Title | Category | Human | AI | Quadrant | Status |\n");
-    out.push_str("| :--- | :--- | :--- | :---: | :---: | :--- | :--- |\n");
-
-    for (idx, s) in report.suggestions.iter().enumerate() {
-        let status = match report.created.iter().find(|c| c.title == s.title) {
-            Some(_) if report.dry_run => "Would create (dry-run)".to_string(),
-            Some(c) => format!("[#{}]({})", c.number, c.html_url),
-            None => "Suggested only".to_string(),
-        };
-        out.push_str(&format!(
-            "| {} | {} | `{}` | {}/10 | {}/10 | **{}** | {} |\n",
-            idx + 1,
-            s.title.replace('|', "\\|"),
-            s.category,
-            s.human_value,
-            s.ai_readiness,
-            s.quadrant.display_name(),
-            status
-        ));
-    }
+    append_suggestions_table(&mut out, report);
 
     out.push('\n');
     for (idx, s) in report.suggestions.iter().enumerate() {
@@ -220,8 +210,160 @@ pub fn render_markdown(report: &ScanReport) -> String {
     out
 }
 
+pub fn render_pr_comment(report: &ScanReport) -> String {
+    let mut out = String::new();
+    out.push_str(PR_COMMENT_MARKER);
+    out.push('\n');
+    out.push_str("## IssueFox Follow-Up Suggestions\n\n");
+
+    if report.suggestions.is_empty() {
+        out.push_str(&format!(
+            "_No high-signal follow-up issues found for {} (`{}`). Nice work!_\n",
+            report.scope, report.head_sha
+        ));
+        return out;
+    }
+
+    let total = report.suggestions.len();
+    let created_count = report.created.len();
+    let review_count = total.saturating_sub(created_count);
+    let dry_run_suffix = if report.dry_run { " *(dry-run)*" } else { "" };
+
+    out.push_str(&format!(
+        "Scouted **{}** (`{}`): **{}** suggestion(s) surfaced · **{}** auto-created{} · **{}** suggested for review.\n\n",
+        report.scope, report.head_sha, total, created_count, dry_run_suffix, review_count
+    ));
+
+    out.push_str(&format!(
+        "<details>\n<summary>View {} follow-up suggestion(s) ({} auto-created, {} for review)</summary>\n\n",
+        total, created_count, review_count
+    ));
+
+    append_suggestions_table(&mut out, report);
+
+    out.push('\n');
+    for (idx, s) in report.suggestions.iter().enumerate() {
+        out.push_str(&format!(
+            "### {}. {} ({})\n\n",
+            idx + 1,
+            sanitize_details_content(&s.title),
+            s.quadrant.display_name()
+        ));
+        if !s.witty_rationale.is_empty() {
+            out.push_str(&format!(
+                "> {}\n\n",
+                sanitize_details_content(&s.witty_rationale)
+            ));
+        }
+        out.push_str(&format!("{}\n\n", sanitize_details_content(&s.summary)));
+        if !s.why_it_matters.is_empty() {
+            out.push_str(&format!(
+                "**Why It Matters:** {}\n\n",
+                sanitize_details_content(&s.why_it_matters)
+            ));
+        }
+        if !s.evidence.is_empty() {
+            out.push_str("**Evidence:**\n");
+            for ev in &s.evidence {
+                out.push_str(&format!("- `{}`\n", sanitize_details_content(ev)));
+            }
+            out.push('\n');
+        }
+        if !s.acceptance_criteria.is_empty() {
+            out.push_str("**Acceptance Criteria:**\n");
+            for ac in &s.acceptance_criteria {
+                let cleaned = ac.trim_start_matches("- [ ] ").trim_start_matches("- ");
+                out.push_str(&format!("- [ ] {}\n", sanitize_details_content(cleaned)));
+            }
+            out.push('\n');
+        }
+    }
+
+    out.push_str(&format!(
+        "<sub>Provider: `{}` (scout: `{}`, skeptic: `{}`)</sub>\n",
+        report.provider, report.model, report.scorer_model
+    ));
+    out.push_str("</details>\n");
+    truncate_pr_comment(out, MAX_PR_COMMENT_CHARS)
+}
+
+pub async fn post_pr_comment(
+    report: &ScanReport,
+    pr_number: u64,
+    tracker: Option<&dyn IssueTracker>,
+) -> Result<Option<PrComment>> {
+    if report.dry_run {
+        return Ok(None);
+    }
+
+    let tracker = tracker.ok_or_else(|| {
+        anyhow::anyhow!(
+            "PR comment mode requires GitHub credentials (GITHUB_TOKEN) and repo slug, or pass --dry-run."
+        )
+    })?;
+
+    let body = render_pr_comment(report);
+    let comment = tracker.upsert_pr_comment(pr_number, &body).await?;
+    Ok(Some(comment))
+}
+
 pub fn render_json(report: &ScanReport) -> Result<String> {
     Ok(serde_json::to_string_pretty(report)?)
+}
+
+fn append_suggestions_table(out: &mut String, report: &ScanReport) {
+    out.push_str("| # | Title | Category | Human | AI | Quadrant | Status |\n");
+    out.push_str("| :--- | :--- | :--- | :---: | :---: | :--- | :--- |\n");
+
+    for (idx, s) in report.suggestions.iter().enumerate() {
+        let status = match report.created.iter().find(|c| c.title == s.title) {
+            Some(_) if report.dry_run => "Would create (dry-run)".to_string(),
+            Some(c) => format!("[#{}]({})", c.number, c.html_url),
+            None => "Suggested only".to_string(),
+        };
+        out.push_str(&format!(
+            "| {} | {} | `{}` | {}/10 | {}/10 | **{}** | {} |\n",
+            idx + 1,
+            sanitize_details_content(&s.title).replace('|', "\\|"),
+            s.category,
+            s.human_value,
+            s.ai_readiness,
+            s.quadrant.display_name(),
+            status
+        ));
+    }
+}
+
+fn sanitize_details_content(input: &str) -> String {
+    CLOSING_DETAILS_RE
+        .replace_all(input, "&lt;/details&gt;")
+        .into_owned()
+}
+
+fn truncate_pr_comment(body: String, max_chars: usize) -> String {
+    if body.chars().count() <= max_chars {
+        return body;
+    }
+
+    let suffix = if body.contains("<details>") {
+        "\n\n_...truncated to fit GitHub's 65,536-character PR comment limit._\n</details>\n"
+    } else {
+        "\n\n_...truncated to fit GitHub's 65,536-character PR comment limit._\n"
+    };
+    let suffix_chars = suffix.chars().count();
+    let keep_chars = max_chars.saturating_sub(suffix_chars);
+
+    let cut_byte = body
+        .char_indices()
+        .nth(keep_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(body.len());
+    let mut prefix = &body[..cut_byte];
+    if let Some(last_nl) = prefix.rfind('\n') {
+        prefix = &prefix[..last_nl];
+    }
+
+    format!("{prefix}{suffix}")
 }
 
 #[cfg(test)]
@@ -233,6 +375,16 @@ mod tests {
 
     struct FakeTracker {
         created: Mutex<Vec<NewIssueRequest>>,
+        comments: Mutex<Vec<(u64, String)>>,
+    }
+
+    impl FakeTracker {
+        fn new() -> Self {
+            Self {
+                created: Mutex::new(vec![]),
+                comments: Mutex::new(vec![]),
+            }
+        }
     }
 
     #[async_trait]
@@ -252,6 +404,20 @@ mod tests {
                 number: num,
                 html_url: format!("https://github.com/o/r/issues/{num}"),
                 title: req.title.clone(),
+            })
+        }
+
+        async fn upsert_pr_comment(&self, pr_number: u64, body: &str) -> Result<PrComment> {
+            let mut guard = self.comments.lock().unwrap();
+            let updated = guard.iter().any(|(pr, _)| *pr == pr_number);
+            guard.push((pr_number, body.to_string()));
+            Ok(PrComment {
+                id: 500 + pr_number,
+                html_url: format!(
+                    "https://github.com/o/r/pull/{pr_number}#issuecomment-{}",
+                    500 + pr_number
+                ),
+                updated,
             })
         }
     }
@@ -288,9 +454,7 @@ mod tests {
             auto_create_min_ai_score: Some(6),
             max_create: 2,
         };
-        let tracker = FakeTracker {
-            created: Mutex::new(vec![]),
-        };
+        let tracker = FakeTracker::new();
 
         let base_labels = vec!["issuefox".to_string()];
         let (created, below, capped) = run_ci_creation(&CiCreationParams {
@@ -380,5 +544,133 @@ mod tests {
         assert_eq!(parsed["token_usage"]["input_tokens"], 12_500);
         assert_eq!(parsed["token_usage"]["output_tokens"], 1_250);
         assert_eq!(parsed["estimated_cost_usd"], 0.0425);
+    }
+
+    #[test]
+    fn render_pr_comment_includes_marker_collapsible_summary_and_mid_tier_suggestions() {
+        let report = ScanReport {
+            scope: "range main..HEAD".into(),
+            head_sha: "abc1234".into(),
+            provider: "antigravity".into(),
+            model: "gemini-4-neon".into(),
+            scorer_model: "gemini-4-hydrogen".into(),
+            dry_run: false,
+            suggestions: vec![
+                make_suggestion("High 1", 9, 8, "fp1"),
+                make_suggestion("Mid 1", 7, 8, "fp2"),
+            ],
+            created: vec![CreatedIssue {
+                number: 10,
+                html_url: "https://github.com/o/r/issues/10".into(),
+                title: "High 1".into(),
+            }],
+            below_ci_threshold: 1,
+            capped_by_max_create: 0,
+            token_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+        };
+
+        let md = render_pr_comment(&report);
+        assert!(md.starts_with(PR_COMMENT_MARKER));
+        assert!(md.contains("<details>"));
+        assert!(md.contains(
+            "<summary>View 2 follow-up suggestion(s) (1 auto-created, 1 for review)</summary>"
+        ));
+        assert!(md.contains("[#10](https://github.com/o/r/issues/10)"));
+        assert!(md.contains("Suggested only"));
+        assert!(md.contains("**Why It Matters:** Impact"));
+        assert!(md.contains("</details>"));
+    }
+
+    #[test]
+    fn render_pr_comment_handles_empty_suggestions() {
+        let report = ScanReport {
+            scope: "range main..HEAD".into(),
+            head_sha: "abc1234".into(),
+            provider: "antigravity".into(),
+            model: "gemini-4-neon".into(),
+            scorer_model: "gemini-4-hydrogen".into(),
+            dry_run: false,
+            suggestions: vec![],
+            created: vec![],
+            below_ci_threshold: 0,
+            capped_by_max_create: 0,
+            token_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+        };
+
+        let md = render_pr_comment(&report);
+        assert!(md.starts_with(PR_COMMENT_MARKER));
+        assert!(md.contains("No high-signal follow-up issues found"));
+    }
+
+    #[tokio::test]
+    async fn post_pr_comment_respects_dry_run_and_requires_tracker() {
+        let mut report = ScanReport {
+            scope: "range main..HEAD".into(),
+            head_sha: "abc1234".into(),
+            provider: "antigravity".into(),
+            model: "gemini-4-neon".into(),
+            scorer_model: "gemini-4-hydrogen".into(),
+            dry_run: true,
+            suggestions: vec![make_suggestion("Mid 1", 7, 8, "fp2")],
+            created: vec![],
+            below_ci_threshold: 1,
+            capped_by_max_create: 0,
+            token_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+        };
+        let tracker = FakeTracker::new();
+
+        // Dry run must not post any comment.
+        let dry = post_pr_comment(&report, 42, Some(&tracker)).await.unwrap();
+        assert!(dry.is_none());
+        assert!(tracker.comments.lock().unwrap().is_empty());
+
+        // Missing tracker without dry-run must error.
+        report.dry_run = false;
+        let err = post_pr_comment(&report, 42, None).await;
+        assert!(err.is_err());
+
+        // First post creates; second post updates.
+        let first = post_pr_comment(&report, 42, Some(&tracker))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!first.updated);
+        let second = post_pr_comment(&report, 42, Some(&tracker))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second.updated);
+        assert_eq!(tracker.comments.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn render_pr_comment_sanitizes_closing_details_and_enforces_length_limit() {
+        let mut s = make_suggestion("Fix </details> rendering", 7, 8, "fp-html");
+        s.summary = format!("Contains </DETAILS> and {}", "x".repeat(70_000));
+        let report = ScanReport {
+            scope: "range main..HEAD".into(),
+            head_sha: "abc1234".into(),
+            provider: "antigravity".into(),
+            model: "gemini-4-neon".into(),
+            scorer_model: "gemini-4-hydrogen".into(),
+            dry_run: false,
+            suggestions: vec![s],
+            created: vec![],
+            below_ci_threshold: 1,
+            capped_by_max_create: 0,
+            token_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+        };
+
+        let md = render_pr_comment(&report);
+        assert!(md.starts_with(PR_COMMENT_MARKER));
+        assert!(md.chars().count() <= MAX_PR_COMMENT_CHARS);
+        assert!(md.ends_with("</details>\n"));
+        assert_eq!(md.matches("</details>").count(), 1);
+        assert!(md.contains("&lt;/details&gt;"));
+        assert!(md.contains("truncated to fit GitHub's 65,536-character PR comment limit"));
     }
 }

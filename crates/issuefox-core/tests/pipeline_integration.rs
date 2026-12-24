@@ -5,12 +5,15 @@ use tempfile::tempdir;
 use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use issuefox_core::ci::{CiCreationParams, ScanReport, render_markdown, run_ci_creation};
+use issuefox_core::ci::{
+    CiCreationParams, ScanReport, post_pr_comment, render_markdown, run_ci_creation,
+};
 use issuefox_core::config::{Config, ProviderConfig, ProviderKind};
 use issuefox_core::git::ScopeSelection;
 use issuefox_core::llm::TokenUsage;
 use issuefox_core::pipeline::{ProgressEvent, ScanPipelineOptions, run_scan_pipeline};
-use issuefox_core::scoring::Quadrant;
+use issuefox_core::scoring::{Quadrant, ScoredSuggestion};
+use issuefox_core::tracker::PR_COMMENT_MARKER;
 use issuefox_core::tracker::github::GitHubTracker;
 
 fn git(dir: &std::path::Path, args: &[&str]) {
@@ -472,4 +475,175 @@ async fn pipeline_recovers_from_429_and_computes_models_dev_cost_estimate() {
     let md = render_markdown(&report);
     assert!(md.contains("**Token usage:** 12,000 input / 1,500 output (13,500 total)"));
     assert!(md.contains("**Estimated cost:** $0.0600"));
+}
+
+#[tokio::test]
+async fn sticky_pr_comment_create_then_update_in_ci_mode() {
+    let gh_server = MockServer::start().await;
+
+    // CI auto-creation posts only the 9/10 issue, leaving the 7/10 mid-tier suggestion for PR review.
+    Mock::given(method("POST"))
+        .and(path("/repos/octo/sample/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "number": 101,
+            "html_url": "https://github.com/octo/sample/issues/101",
+            "title": "Fix crash on empty config"
+        })))
+        .expect(1)
+        .mount(&gh_server)
+        .await;
+
+    // Pass 1 (initial push): no existing sticky comment -> POST creates comment #9001.
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/sample/issues/42/comments"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&gh_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/octo/sample/issues/42/comments"))
+        .and(body_string_contains(PR_COMMENT_MARKER))
+        .and(body_string_contains("<details>"))
+        .and(body_string_contains("Fix crash on empty config"))
+        .and(body_string_contains("Add edge-case test for empty header"))
+        .and(body_string_contains("Suggested only"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 9001,
+            "html_url": "https://github.com/octo/sample/pull/42#issuecomment-9001"
+        })))
+        .expect(1)
+        .mount(&gh_server)
+        .await;
+
+    // Pass 2 (force-push): sticky comment #9001 exists -> PATCH updates in place without spamming.
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/sample/issues/42/comments"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 9001,
+                "body": format!("{PR_COMMENT_MARKER}\n## IssueFox Follow-Up Suggestions\n")
+            }
+        ])))
+        .expect(1)
+        .mount(&gh_server)
+        .await;
+
+    Mock::given(method("PATCH"))
+        .and(path("/repos/octo/sample/issues/comments/9001"))
+        .and(body_string_contains(PR_COMMENT_MARKER))
+        .and(body_string_contains("def5678"))
+        .and(body_string_contains(
+            "No high-signal follow-up issues found",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 9001,
+            "html_url": "https://github.com/octo/sample/pull/42#issuecomment-9001"
+        })))
+        .expect(1)
+        .mount(&gh_server)
+        .await;
+
+    let tracker =
+        GitHubTracker::new(gh_server.uri(), "octo/sample", Some("ghp_test".into())).unwrap();
+
+    let suggestions = vec![
+        ScoredSuggestion {
+            title: "Fix crash on empty config".into(),
+            category: "bug".into(),
+            summary: "Panics when config file is empty.".into(),
+            why_it_matters: "Crashes CLI on startup.".into(),
+            evidence: vec!["src/config.rs:42".into()],
+            acceptance_criteria: vec!["Handle empty file gracefully".into()],
+            related_issue: None,
+            human_value: 9,
+            ai_readiness: 8,
+            quadrant: Quadrant::PrimeBotSnack,
+            witty_rationale: "Empty files shouldn't ruin Friday.".into(),
+            critique_notes: "Concrete crash.".into(),
+            fingerprint: "fp-high-1".into(),
+        },
+        ScoredSuggestion {
+            title: "Add edge-case test for empty header".into(),
+            category: "tests".into(),
+            summary: "Header parsing lacks a unit test for blank values.".into(),
+            why_it_matters: "Prevents regressions during future refactors.".into(),
+            evidence: vec!["src/http.rs:18".into()],
+            acceptance_criteria: vec!["Add blank-header unit test".into()],
+            related_issue: None,
+            human_value: 7,
+            ai_readiness: 9,
+            quadrant: Quadrant::PrimeBotSnack,
+            witty_rationale: "Cheap test, big peace of mind.".into(),
+            critique_notes: "Good mid-tier follow-up.".into(),
+            fingerprint: "fp-mid-1".into(),
+        },
+    ];
+
+    let config = Config::default();
+    let base_labels = vec!["issuefox".to_string()];
+    let (created, below, capped) = run_ci_creation(&CiCreationParams {
+        suggestions: &suggestions,
+        existing_issues: &[],
+        ci: &config.ci,
+        base_labels: &base_labels,
+        head_sha: "abc1234",
+        scope_label: "range main..HEAD",
+        dry_run: false,
+        tracker: Some(&tracker),
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(created.len(), 1);
+    assert_eq!(below, 1);
+    assert_eq!(capped, 0);
+
+    let report_v1 = ScanReport {
+        scope: "range main..HEAD".into(),
+        head_sha: "abc1234".into(),
+        provider: "antigravity".into(),
+        model: "gemini-4-neon".into(),
+        scorer_model: "gemini-4-hydrogen".into(),
+        dry_run: false,
+        suggestions,
+        created,
+        below_ci_threshold: below,
+        capped_by_max_create: capped,
+        token_usage: TokenUsage::default(),
+        estimated_cost_usd: None,
+    };
+
+    let comment_v1 = post_pr_comment(&report_v1, 42, Some(&tracker))
+        .await
+        .unwrap()
+        .expect("should post comment");
+    assert_eq!(comment_v1.id, 9001);
+    assert!(!comment_v1.updated);
+
+    // Force-push pass: all findings resolved -> updates sticky comment in place.
+    let report_v2 = ScanReport {
+        scope: "range main..HEAD".into(),
+        head_sha: "def5678".into(),
+        provider: "antigravity".into(),
+        model: "gemini-4-neon".into(),
+        scorer_model: "gemini-4-hydrogen".into(),
+        dry_run: false,
+        suggestions: vec![],
+        created: vec![],
+        below_ci_threshold: 0,
+        capped_by_max_create: 0,
+        token_usage: TokenUsage::default(),
+        estimated_cost_usd: None,
+    };
+
+    let comment_v2 = post_pr_comment(&report_v2, 42, Some(&tracker))
+        .await
+        .unwrap()
+        .expect("should update comment");
+    assert_eq!(comment_v2.id, 9001);
+    assert!(comment_v2.updated);
 }

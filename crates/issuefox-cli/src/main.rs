@@ -11,8 +11,8 @@ use tracing_subscriber::EnvFilter;
 use cli::{Cli, Commands, DismissalsAction, ModelsArgs, OutputFormat, ScanArgs};
 use issuefox_core::catalog::{CatalogSource, list_models_from_catalog, list_models_live};
 use issuefox_core::ci::{
-    CiCreationParams, ScanReport, format_cost_usd, format_token_count, render_json,
-    render_markdown, run_ci_creation,
+    CiCreationParams, ScanReport, format_cost_usd, format_token_count, post_pr_comment,
+    render_json, render_markdown, run_ci_creation,
 };
 use issuefox_core::config::{Config, DEFAULT_CATALOG_URL, ProviderConfig, ProviderKind};
 use issuefox_core::git::{ScopeSelection, detect_github_repo, repo_root};
@@ -257,6 +257,8 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
     let mut cfg = Config::load(&root, explicit_config)?;
     cfg.apply_overrides(&args.to_overrides());
 
+    let pr_comment = args.resolved_pr_comment()?;
+
     let format = args.format.unwrap_or(if args.ci {
         OutputFormat::Md
     } else {
@@ -373,10 +375,27 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
             "!".yellow().bold(),
             pipeline_out.scope.label
         );
+        if let Some(pr_number) = pr_comment {
+            let report = ScanReport {
+                scope: pipeline_out.scope.label.clone(),
+                head_sha: pipeline_out.scope.head_sha.clone(),
+                provider: cfg.provider.kind.as_str().to_string(),
+                model: pipeline_out.scout_model,
+                scorer_model: pipeline_out.scorer_model,
+                dry_run: args.dry_run,
+                suggestions: Vec::new(),
+                created: Vec::new(),
+                below_ci_threshold: 0,
+                capped_by_max_create: 0,
+                token_usage: pipeline_out.token_usage,
+                estimated_cost_usd: pipeline_out.estimated_cost_usd,
+            };
+            post_and_log_pr_comment(&report, pr_number, tracker_ref).await?;
+        }
         return Ok(());
     }
 
-    if args.ci || format != OutputFormat::Tty {
+    if args.ci || pr_comment.is_some() || format != OutputFormat::Tty {
         let (created, below_ci_threshold, capped_by_max_create) = if args.ci {
             run_ci_creation(&CiCreationParams {
                 suggestions: &pipeline_out.suggestions,
@@ -407,6 +426,10 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
             token_usage: pipeline_out.token_usage,
             estimated_cost_usd: pipeline_out.estimated_cost_usd,
         };
+
+        if let Some(pr_number) = pr_comment {
+            post_and_log_pr_comment(&report, pr_number, tracker_ref).await?;
+        }
 
         match format {
             OutputFormat::Md => print!("{}", render_markdown(&report)),
@@ -447,6 +470,30 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
         outcome.dismissed
     );
 
+    Ok(())
+}
+
+async fn post_and_log_pr_comment(
+    report: &ScanReport,
+    pr_number: u64,
+    tracker: Option<&dyn IssueTracker>,
+) -> Result<()> {
+    match post_pr_comment(report, pr_number, tracker).await? {
+        Some(comment) => {
+            let action = if comment.updated { "Updated" } else { "Posted" };
+            eprintln!(
+                "{} {action} PR comment on #{pr_number}: {}",
+                "✓".bright_green().bold(),
+                comment.html_url
+            );
+        }
+        None => {
+            eprintln!(
+                "{} Would upsert sticky PR comment on #{pr_number}",
+                "[dry-run]".yellow().bold()
+            );
+        }
+    }
     Ok(())
 }
 
