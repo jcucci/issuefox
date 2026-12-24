@@ -9,9 +9,7 @@ use owo_colors::OwoColorize;
 use tracing_subscriber::EnvFilter;
 
 use cli::{Cli, Commands, DismissalsAction, ModelsArgs, OutputFormat, ScanArgs};
-use issuefox_core::catalog::{
-    CatalogSource, list_models_from_catalog, list_models_live,
-};
+use issuefox_core::catalog::{CatalogSource, list_models_from_catalog, list_models_live};
 use issuefox_core::ci::{
     CiCreationParams, ScanReport, render_json, render_markdown, run_ci_creation,
 };
@@ -77,7 +75,10 @@ fn handle_init(force: bool) -> Result<()> {
 }
 
 fn handle_providers() {
-    println!("{}\n", "Supported LLM Provider Presets (2026 Curated Defaults)".bold());
+    println!(
+        "{}\n",
+        "Supported LLM Provider Presets (2026 Curated Defaults)".bold()
+    );
     println!(
         "{:<15} {:<7} {:<28} {:<26} {:<24} {}",
         "PROVIDER".bold(),
@@ -130,12 +131,7 @@ async fn handle_models(args: ModelsArgs) -> Result<()> {
             match list_models_live(&cfg).await {
                 Ok(l) => l,
                 Err(err) => {
-                    eprintln!(
-                        "{} {}: {}",
-                        "warn:".yellow().bold(),
-                        kind.as_str(),
-                        err
-                    );
+                    eprintln!("{} {}: {}", "warn:".yellow().bold(), kind.as_str(), err);
                     continue;
                 }
             }
@@ -176,11 +172,14 @@ async fn handle_models(args: ModelsArgs) -> Result<()> {
                 Some(false) => "no",
                 None => "?",
             };
-            let note = m
-                .recommended_role
-                .as_deref()
-                .unwrap_or(&m.name);
-            println!("  {:<34} {:<10} {:<8} {}", m.id, ctx.dimmed(), tools, note.dimmed());
+            let note = m.recommended_role.as_deref().unwrap_or(&m.name);
+            println!(
+                "  {:<34} {:<10} {:<8} {}",
+                m.id,
+                ctx.dimmed(),
+                tools,
+                note.dimmed()
+            );
         }
         if listing.models.len() > args.limit {
             println!(

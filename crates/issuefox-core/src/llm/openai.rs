@@ -181,22 +181,23 @@ impl LlmProvider for OpenAiCompatProvider {
             })?;
 
         // Some local servers reject response_format: json_object; retry cleanly without it.
-        let resp = if resp.status() == StatusCode::BAD_REQUEST && req.json_mode && req.tools.is_empty() {
-            let err_body = resp.text().await.unwrap_or_default();
-            if err_body.to_ascii_lowercase().contains("response_format") {
-                let fallback_payload = self.build_payload(req, false);
-                self.client
-                    .post(&url)
-                    .json(&fallback_payload)
-                    .send()
-                    .await
-                    .with_context(|| format!("Fallback HTTP request to {} failed", url))?
+        let resp =
+            if resp.status() == StatusCode::BAD_REQUEST && req.json_mode && req.tools.is_empty() {
+                let err_body = resp.text().await.unwrap_or_default();
+                if err_body.to_ascii_lowercase().contains("response_format") {
+                    let fallback_payload = self.build_payload(req, false);
+                    self.client
+                        .post(&url)
+                        .json(&fallback_payload)
+                        .send()
+                        .await
+                        .with_context(|| format!("Fallback HTTP request to {} failed", url))?
+                } else {
+                    anyhow::bail!("{} API returned 400 Bad Request: {}", self.label, err_body);
+                }
             } else {
-                anyhow::bail!("{} API returned 400 Bad Request: {}", self.label, err_body);
-            }
-        } else {
-            resp
-        };
+                resp
+            };
 
         let status = resp.status();
         if !status.is_success() {
@@ -274,14 +275,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new(
-            "ollama",
-            format!("{}/v1", server.uri()),
-            None,
-            30,
-            false,
-        )
-        .unwrap();
+        let provider =
+            OpenAiCompatProvider::new("ollama", format!("{}/v1", server.uri()), None, 30, false)
+                .unwrap();
 
         let resp = provider
             .complete(&CompletionRequest {

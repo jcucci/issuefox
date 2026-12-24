@@ -80,7 +80,10 @@ pub fn parse_github_remote(url: &str) -> Option<String> {
 }
 
 pub fn detect_default_base_ref(root: &Path) -> Option<String> {
-    if let Ok(sym) = run_git(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+    if let Ok(sym) = run_git(
+        root,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    ) {
         let trimmed = sym.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
@@ -316,10 +319,16 @@ fn collect_repo_churn_scope(
 ) -> Result<CodeScope> {
     // Rank files by commit touch count in the last 100 commits
     let mut churn: HashMap<String, usize> = HashMap::new();
-    if let Ok(log_out) = run_git(root, &["log", "-n", "100", "--name-only", "--pretty=format:"]) {
+    if let Ok(log_out) = run_git(
+        root,
+        &["log", "-n", "100", "--name-only", "--pretty=format:"],
+    ) {
         for line in log_out.lines() {
             let trimmed = line.trim();
-            if !trimmed.is_empty() && !is_excluded(trimmed, ignore_set) && root.join(trimmed).is_file() {
+            if !trimmed.is_empty()
+                && !is_excluded(trimmed, ignore_set)
+                && root.join(trimmed).is_file()
+            {
                 *churn.entry(trimmed.to_string()).or_insert(0) += 1;
             }
         }
@@ -550,7 +559,8 @@ mod tests {
 
     #[test]
     fn redacts_common_secret_tokens() {
-        let sample = "token=ghp_1234567890abcdefghij123456 key=sk-proj-abcdefghijklmnopqrstuvwxyz1234";
+        let sample =
+            "token=ghp_1234567890abcdefghij123456 key=sk-proj-abcdefghijklmnopqrstuvwxyz1234";
         let clean = redact_secrets(sample);
         assert!(clean.contains("[REDACTED_GITHUB_TOKEN]"));
         assert!(clean.contains("[REDACTED_API_KEY]"));
@@ -574,7 +584,11 @@ mod tests {
         run_git(dir.path(), &["config", "user.name", "Test"]).unwrap();
 
         std::fs::write(dir.path().join("README.md"), "# Demo Repo\n").unwrap();
-        std::fs::write(dir.path().join("lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
         run_git(dir.path(), &["add", "."]).unwrap();
         run_git(dir.path(), &["commit", "-m", "initial"]).unwrap();
 

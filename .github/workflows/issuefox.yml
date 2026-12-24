@@ -11,23 +11,131 @@ jobs:
     permissions:
       contents: read
       issues: write
+    env:
+      # Pin a release tag (e.g. v0.1.0) for reproducible CI runs, or use "latest".
+      ISSUEFOX_VERSION: latest
+      ISSUEFOX_REPO: jcucci/issuefox
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      # Downloads and SHA256-verifies the prebuilt release binary for fast CI runs.
+      # Fallback (building from source): if no GitHub Release exists yet (or when
+      # testing unreleased changes inside the issuefox repository), this workflow
+      # falls back to `cargo build --release -p issuefox-cli`. In external repos,
+      # pin `ISSUEFOX_VERSION` to a published tag (e.g. `v0.1.0`) or replace this
+      # step with a `cargo install --git https://github.com/jcucci/issuefox issuefox-cli`
+      # step.
+      - name: Download issuefox release binary
+        id: download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
 
-      - name: Build issuefox
-        run: cargo build --release -p issuefox-cli
+          os="$(uname -s)"
+          arch="$(uname -m)"
+          case "${os}/${arch}" in
+            Linux/x86_64)  target="x86_64-unknown-linux-gnu" ;;
+            Linux/aarch64) target="aarch64-unknown-linux-gnu" ;;
+            Darwin/arm64)  target="aarch64-apple-darwin" ;;
+            *)
+              echo "Unsupported platform ${os}/${arch}. Build from source with: cargo build --release -p issuefox-cli" >&2
+              exit 1
+              ;;
+          esac
+
+          archive="issuefox-${target}.tar.gz"
+          workdir="${RUNNER_TEMP}/issuefox"
+          mkdir -p "${workdir}"
+
+          # Resolve "latest" once to a concrete tag URL so the archive and
+          # SHA256SUMS.txt are always downloaded from the exact same release.
+          resolved_tag="${ISSUEFOX_VERSION}"
+          if [ "${resolved_tag}" = "latest" ]; then
+            resolved_url="$(curl -fsSLI --retry 3 --retry-delay 2 --retry-connrefused \
+              -o /dev/null -w '%{url_effective}' \
+              "https://github.com/${ISSUEFOX_REPO}/releases/latest" || true)"
+            if [[ "${resolved_url}" == */releases/tag/* ]]; then
+              resolved_tag="${resolved_url##*/releases/tag/}"
+            else
+              resolved_tag=""
+            fi
+          fi
+
+          downloaded="false"
+          if [ -n "${resolved_tag}" ]; then
+            base_url="https://github.com/${ISSUEFOX_REPO}/releases/download/${resolved_tag}"
+            if curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+                "${base_url}/${archive}" -o "${workdir}/${archive}" \
+              && curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+                "${base_url}/SHA256SUMS.txt" -o "${workdir}/SHA256SUMS.txt"; then
+              downloaded="true"
+            fi
+          fi
+
+          # Private-repo fallback via gh CLI when running in the same repository.
+          if [ "${downloaded}" != "true" ] && [ "${ISSUEFOX_REPO}" = "${GITHUB_REPOSITORY}" ] && command -v gh >/dev/null 2>&1; then
+            gh_args=(--repo "${ISSUEFOX_REPO}" --pattern "${archive}" --pattern "SHA256SUMS.txt" --dir "${workdir}" --clobber)
+            if [ "${ISSUEFOX_VERSION}" = "latest" ]; then
+              if gh release download "${gh_args[@]}" >/dev/null 2>&1; then
+                downloaded="true"
+              fi
+            else
+              if gh release download "${ISSUEFOX_VERSION}" "${gh_args[@]}" >/dev/null 2>&1; then
+                downloaded="true"
+              fi
+            fi
+          fi
+
+          if [ "${downloaded}" != "true" ]; then
+            if [ -f "crates/issuefox-cli/Cargo.toml" ]; then
+              echo "::warning::No prebuilt release binary found for ${ISSUEFOX_REPO}@${ISSUEFOX_VERSION}; falling back to building from source."
+              echo "installed=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            echo "Failed to download ${archive} from ${ISSUEFOX_REPO}@${ISSUEFOX_VERSION}. Publish a release or build from source." >&2
+            exit 1
+          fi
+
+          (
+            cd "${workdir}"
+            checksum_line="$(awk -v file="${archive}" '$2 == file { print; found = 1 } END { exit !found }' SHA256SUMS.txt)"
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '%s\n' "${checksum_line}" | sha256sum -c -
+            else
+              printf '%s\n' "${checksum_line}" | shasum -a 256 -c -
+            fi
+          )
+
+          tar -xzf "${workdir}/${archive}" -C "${workdir}" issuefox
+          chmod +x "${workdir}/issuefox"
+          echo "${workdir}" >> "${GITHUB_PATH}"
+          echo "installed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust toolchain (source fallback)
+        if: steps.download.outputs.installed != 'true'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build issuefox from source (fallback)
+        if: steps.download.outputs.installed != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p issuefox-cli
+          workdir="${RUNNER_TEMP}/issuefox"
+          mkdir -p "${workdir}"
+          cp target/release/issuefox "${workdir}/issuefox"
+          echo "${workdir}" >> "${GITHUB_PATH}"
 
       - name: Scout merged PR for follow-up issues
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          ./target/release/issuefox scan \
+          issuefox scan \
             --ci \
             --provider antigravity \
             --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" \

@@ -206,8 +206,17 @@ async fn end_to_end_pipeline_with_tool_call_scoring_and_ci_creation() {
     .unwrap();
 
     assert!(!out.empty_scope);
-    assert!(events.iter().any(|e| matches!(e, ProgressEvent::RunningScout { .. })));
-    assert!(events.iter().any(|e| matches!(e, ProgressEvent::Completed { suggestion_count: 1 })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ProgressEvent::RunningScout { .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ProgressEvent::Completed {
+            suggestion_count: 1
+        }
+    )));
     assert_eq!(out.suggestions.len(), 1);
     assert_eq!(out.suggestions[0].quadrant, Quadrant::PrimeBotSnack);
 

@@ -102,9 +102,7 @@ fn build_skeptic_user_prompt(
     let mut out = String::new();
 
     out.push_str("## Candidate Issues to Critique & Score\n```json\n");
-    out.push_str(
-        &serde_json::to_string_pretty(candidates).unwrap_or_else(|_| "[]".to_string()),
-    );
+    out.push_str(&serde_json::to_string_pretty(candidates).unwrap_or_else(|_| "[]".to_string()));
     out.push_str("\n```\n\n");
 
     out.push_str("## Existing Issues (for duplicate & not_planned rejection checks)\n");
@@ -117,7 +115,10 @@ fn build_skeptic_user_prompt(
                 .as_deref()
                 .map(|r| format!("/{r}"))
                 .unwrap_or_default();
-            out.push_str(&format!("- #{} ({}{}): {}\n", issue.number, issue.state, reason, issue.title));
+            out.push_str(&format!(
+                "- #{} ({}{}): {}\n",
+                issue.number, issue.state, reason, issue.title
+            ));
         }
         out.push('\n');
     }

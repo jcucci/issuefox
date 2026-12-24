@@ -50,7 +50,11 @@ pub async fn run_scout(
         let req = CompletionRequest {
             model: params.model.to_string(),
             messages: messages.clone(),
-            tools: if allow_tools { tools.clone() } else { Vec::new() },
+            tools: if allow_tools {
+                tools.clone()
+            } else {
+                Vec::new()
+            },
             temperature: 0.25,
             max_tokens: 4096,
             json_mode: !allow_tools,
@@ -141,7 +145,10 @@ fn build_scout_user_prompt(
     dismissals: &DismissalStore,
 ) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# Code Scope: {} (HEAD `{}`)\n\n", scope.label, scope.head_sha));
+    out.push_str(&format!(
+        "# Code Scope: {} (HEAD `{}`)\n\n",
+        scope.label, scope.head_sha
+    ));
 
     if !scope.commit_log.is_empty() {
         out.push_str("## Commits in Scope\n");
@@ -206,7 +213,10 @@ fn build_scout_user_prompt(
     if !scope.file_snapshots.is_empty() {
         out.push_str("## File Snapshots\n");
         for snap in &scope.file_snapshots {
-            out.push_str(&format!("### `{}`\n```\n{}\n```\n\n", snap.path, snap.content));
+            out.push_str(&format!(
+                "### `{}`\n```\n{}\n```\n\n",
+                snap.path, snap.content
+            ));
         }
     }
 

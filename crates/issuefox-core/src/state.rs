@@ -64,8 +64,7 @@ impl DismissalStore {
 
     pub fn remove_by_prefix(&mut self, prefix: &str) -> usize {
         let before = self.entries.len();
-        self.entries
-            .retain(|e| !e.fingerprint.starts_with(prefix));
+        self.entries.retain(|e| !e.fingerprint.starts_with(prefix));
         before - self.entries.len()
     }
 
@@ -85,7 +84,11 @@ mod tests {
     fn persists_and_removes_dismissals() {
         let dir = tempdir().unwrap();
         let mut store = DismissalStore::default();
-        store.dismiss("abcd1234ef567890".into(), "Skip me".into(), "tech-debt".into());
+        store.dismiss(
+            "abcd1234ef567890".into(),
+            "Skip me".into(),
+            "tech-debt".into(),
+        );
         store.save(dir.path()).unwrap();
 
         let mut loaded = DismissalStore::load(dir.path()).unwrap();
