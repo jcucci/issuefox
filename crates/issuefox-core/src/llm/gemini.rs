@@ -7,6 +7,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::config::ThinkingLevel;
 use crate::llm::{
     CompletionRequest, CompletionResponse, LlmProvider, Role, TokenUsage, ToolCall, send_with_retry,
 };
@@ -50,6 +51,10 @@ struct GeminiContent {
 struct GeminiPart {
     text: Option<String>,
     function_call: Option<GeminiFunctionCall>,
+    #[serde(default)]
+    thought: Option<bool>,
+    #[serde(default)]
+    thought_signature: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,16 +82,8 @@ impl GeminiProvider {
             api_key: api_key.trim().to_string(),
         })
     }
-}
 
-#[async_trait]
-impl LlmProvider for GeminiProvider {
-    async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse> {
-        let url = format!(
-            "{}/v1beta/models/{}:generateContent?key={}",
-            self.base_url, req.model, self.api_key
-        );
-
+    pub(crate) fn build_payload(&self, req: &CompletionRequest) -> Value {
         let mut system_parts = Vec::new();
         let mut contents: Vec<Value> = Vec::new();
 
@@ -103,12 +100,16 @@ impl LlmProvider for GeminiProvider {
                         parts.push(json!({ "text": msg.content }));
                     }
                     for tc in &msg.tool_calls {
-                        parts.push(json!({
+                        let mut part = json!({
                             "functionCall": {
                                 "name": tc.name,
                                 "args": tc.arguments,
                             }
-                        }));
+                        });
+                        if let Some(ref sig) = tc.thought_signature {
+                            part["thoughtSignature"] = json!(sig);
+                        }
+                        parts.push(part);
                     }
                     contents.push(json!({
                         "role": "model",
@@ -144,6 +145,27 @@ impl LlmProvider for GeminiProvider {
         if req.json_mode && req.tools.is_empty() {
             gen_config["responseMimeType"] = json!("application/json");
         }
+        if let Some(level) = req.thinking_level {
+            let uses_budget = req.model.to_ascii_lowercase().starts_with("gemini-2.5");
+            gen_config["thinkingConfig"] = if uses_budget {
+                let budget = match level {
+                    ThinkingLevel::Off => 0,
+                    ThinkingLevel::Low => 1_024,
+                    ThinkingLevel::Medium => 8_192,
+                    ThinkingLevel::High => 24_576,
+                };
+                json!({ "thinkingBudget": budget })
+            } else {
+                // Gemini 3 / Gemini 4 models use qualitative thinkingLevel tiers.
+                let tier = match level {
+                    ThinkingLevel::Off => "MINIMAL",
+                    ThinkingLevel::Low => "LOW",
+                    ThinkingLevel::Medium => "MEDIUM",
+                    ThinkingLevel::High => "HIGH",
+                };
+                json!({ "thinkingLevel": tier })
+            };
+        }
 
         let mut payload = json!({
             "contents": contents,
@@ -171,6 +193,20 @@ impl LlmProvider for GeminiProvider {
             payload["tools"] = json!([{ "functionDeclarations": decls }]);
         }
 
+        payload
+    }
+}
+
+#[async_trait]
+impl LlmProvider for GeminiProvider {
+    async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse> {
+        let url = format!(
+            "{}/v1beta/models/{}:generateContent?key={}",
+            self.base_url, req.model, self.api_key
+        );
+
+        let payload = self.build_payload(req);
+
         let resp = send_with_retry(self.name(), || self.client.post(&url).json(&payload))
             .await
             .context("Gemini HTTP request failed")?;
@@ -192,6 +228,9 @@ impl LlmProvider for GeminiProvider {
             && let Some(content) = candidate.content
         {
             for (idx, part) in content.parts.into_iter().enumerate() {
+                if part.thought == Some(true) {
+                    continue;
+                }
                 if let Some(t) = part.text {
                     text_parts.push(t);
                 }
@@ -200,6 +239,7 @@ impl LlmProvider for GeminiProvider {
                         id: format!("gemini_call_{idx}"),
                         name: fc.name,
                         arguments: fc.args,
+                        thought_signature: part.thought_signature,
                     });
                 }
             }
@@ -226,6 +266,7 @@ impl LlmProvider for GeminiProvider {
         Ok(CompletionResponse {
             content: text_parts.join("\n"),
             tool_calls,
+            thinking_blocks: Vec::new(),
             usage,
         })
     }
@@ -276,6 +317,7 @@ mod tests {
                 temperature: 0.1,
                 max_tokens: 1024,
                 json_mode: false,
+                thinking_level: None,
             })
             .await
             .unwrap();
@@ -336,6 +378,7 @@ mod tests {
                 temperature: 0.1,
                 max_tokens: 256,
                 json_mode: false,
+                thinking_level: None,
             })
             .await
             .unwrap();
@@ -347,6 +390,124 @@ mod tests {
                 input_tokens: 150,
                 output_tokens: 30,
             })
+        );
+    }
+
+    #[test]
+    fn serializes_thinking_config_for_gemini_4_and_legacy_2_5_models() {
+        let provider = GeminiProvider::new("https://example.test", "gkey".into(), 30).unwrap();
+        let make_req = |model: &str, thinking_level| CompletionRequest {
+            model: model.into(),
+            messages: vec![Message::user("inspect")],
+            tools: vec![],
+            temperature: 0.2,
+            max_tokens: 2048,
+            json_mode: false,
+            thinking_level,
+        };
+
+        let unset = provider.build_payload(&make_req("gemini-4-neon", None));
+        assert!(unset["generationConfig"].get("thinkingConfig").is_none());
+
+        for (level, expected) in [
+            (ThinkingLevel::Off, "MINIMAL"),
+            (ThinkingLevel::Low, "LOW"),
+            (ThinkingLevel::Medium, "MEDIUM"),
+            (ThinkingLevel::High, "HIGH"),
+        ] {
+            let payload = provider.build_payload(&make_req("gemini-4-neon", Some(level)));
+            assert_eq!(
+                payload["generationConfig"]["thinkingConfig"],
+                json!({ "thinkingLevel": expected })
+            );
+        }
+
+        // Legacy Gemini 2.5 models use thinkingBudget instead of thinkingLevel.
+        for (level, expected_budget) in [
+            (ThinkingLevel::Off, 0),
+            (ThinkingLevel::Low, 1_024),
+            (ThinkingLevel::Medium, 8_192),
+            (ThinkingLevel::High, 24_576),
+        ] {
+            let payload = provider.build_payload(&make_req("gemini-2.5-pro", Some(level)));
+            assert_eq!(
+                payload["generationConfig"]["thinkingConfig"],
+                json!({ "thinkingBudget": expected_budget })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_thinking_level_skips_thoughts_and_replays_thought_signature() {
+        use wiremock::matchers::body_partial_json;
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-4-neon:generateContent"))
+            .and(query_param("key", "gkey"))
+            .and(body_partial_json(json!({
+                "generationConfig": {
+                    "thinkingConfig": {
+                        "thinkingLevel": "HIGH"
+                    }
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            { "text": "internal scratchpad", "thought": true },
+                            {
+                                "functionCall": { "name": "read_file", "args": { "path": "src/lib.rs" } },
+                                "thoughtSignature": "gemini_sig_xyz"
+                            }
+                        ]
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = GeminiProvider::new(server.uri(), "gkey".into(), 30).unwrap();
+        let resp = provider
+            .complete(&CompletionRequest {
+                model: "gemini-4-neon".into(),
+                messages: vec![Message::user("scout")],
+                tools: vec![],
+                temperature: 0.25,
+                max_tokens: 4096,
+                json_mode: false,
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .await
+            .unwrap();
+
+        assert!(resp.content.is_empty());
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(
+            resp.tool_calls[0].thought_signature.as_deref(),
+            Some("gemini_sig_xyz")
+        );
+
+        // Follow-up turn must replay thoughtSignature on the model's functionCall part.
+        let next_payload = provider.build_payload(&CompletionRequest {
+            model: "gemini-4-neon".into(),
+            messages: vec![
+                Message::user("scout"),
+                Message::assistant(resp.content, resp.tool_calls),
+                Message::tool_result("gemini_call_1", "read_file", "pub fn ok() {}"),
+            ],
+            tools: vec![],
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: false,
+            thinking_level: Some(ThinkingLevel::High),
+        });
+        assert_eq!(
+            next_payload["contents"][1]["parts"][0]["thoughtSignature"],
+            json!("gemini_sig_xyz")
         );
     }
 }

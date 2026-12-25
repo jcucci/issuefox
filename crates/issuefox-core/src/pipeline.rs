@@ -209,6 +209,7 @@ where
             dismissals: &dismissals,
             focus: &cfg.scan.default_focus,
             model: &scout_model,
+            thinking_level: cfg.provider.resolved_thinking_level(),
             supports_tools: cfg.provider.supports_tools,
             max_tool_turns: cfg.provider.max_tool_turns,
             max_candidates,
@@ -223,6 +224,7 @@ where
     let skeptic_out = run_skeptic(
         provider.as_ref(),
         &scorer_model,
+        cfg.provider.resolved_scorer_thinking_level(),
         &scout_out.candidates,
         &existing_issues,
         &dismissals,

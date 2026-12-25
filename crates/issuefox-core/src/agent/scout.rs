@@ -5,6 +5,7 @@ use serde::Deserialize;
 use tracing::{debug, info};
 
 use crate::agent::tools::RepoToolbox;
+use crate::config::ThinkingLevel;
 use crate::git::{CodeScope, truncate_str};
 use crate::llm::{CompletionRequest, LlmProvider, Message, TokenUsage, extract_json_payload};
 use crate::scoring::CandidateIssue;
@@ -24,6 +25,7 @@ pub struct ScoutParams<'a> {
     pub dismissals: &'a DismissalStore,
     pub focus: &'a [String],
     pub model: &'a str,
+    pub thinking_level: Option<ThinkingLevel>,
     pub supports_tools: bool,
     pub max_tool_turns: usize,
     pub max_candidates: usize,
@@ -62,8 +64,9 @@ pub async fn run_scout(
                 Vec::new()
             },
             temperature: 0.25,
-            max_tokens: 4096,
+            max_tokens: ThinkingLevel::output_token_budget(params.thinking_level, 4096),
             json_mode: !allow_tools,
+            thinking_level: params.thinking_level,
         };
 
         let resp = provider
@@ -81,7 +84,10 @@ pub async fn run_scout(
                 calls = resp.tool_calls.len(),
                 "Scout invoking read-only repo tools"
             );
-            messages.push(Message::assistant(resp.content, resp.tool_calls.clone()));
+            messages.push(
+                Message::assistant(resp.content, resp.tool_calls.clone())
+                    .with_thinking_blocks(resp.thinking_blocks),
+            );
             for call in resp.tool_calls {
                 debug!(tool = %call.name, args = %call.arguments, "Executing repo tool");
                 let result = toolbox.execute(&call.name, &call.arguments);

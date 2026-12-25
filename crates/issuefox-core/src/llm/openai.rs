@@ -7,6 +7,7 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::config::ThinkingLevel;
 use crate::llm::{
     CompletionRequest, CompletionResponse, LlmProvider, Message, Role, TokenUsage, ToolCall,
     send_with_retry,
@@ -16,6 +17,13 @@ pub struct OpenAiCompatProvider {
     label: &'static str,
     client: Client,
     base_url: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PayloadOptions {
+    pub use_json_format: bool,
+    pub include_thinking: bool,
+    pub use_max_completion_tokens: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,15 +110,39 @@ impl OpenAiCompatProvider {
         })
     }
 
-    fn build_payload(&self, req: &CompletionRequest, use_json_format: bool) -> Value {
+    pub(crate) fn build_payload(&self, req: &CompletionRequest, opts: PayloadOptions) -> Value {
         let messages: Vec<Value> = req.messages.iter().map(encode_message).collect();
+        let active_thinking = if opts.include_thinking {
+            req.thinking_level
+        } else {
+            None
+        };
 
         let mut payload = json!({
             "model": req.model,
             "messages": messages,
-            "temperature": req.temperature,
-            "max_tokens": req.max_tokens,
         });
+
+        // OpenAI reasoning models reject `max_tokens` and require `max_completion_tokens`.
+        if opts.use_max_completion_tokens {
+            payload["max_completion_tokens"] = json!(req.max_tokens);
+        } else {
+            payload["max_tokens"] = json!(req.max_tokens);
+        }
+
+        match active_thinking {
+            None => {
+                payload["temperature"] = json!(req.temperature);
+            }
+            Some(ThinkingLevel::Off) => {
+                payload["temperature"] = json!(req.temperature);
+                payload["reasoning_effort"] = json!("none");
+            }
+            Some(level @ (ThinkingLevel::Low | ThinkingLevel::Medium | ThinkingLevel::High)) => {
+                // OpenAI reasoning models reject custom temperature alongside active reasoning_effort.
+                payload["reasoning_effort"] = json!(level.as_str());
+            }
+        }
 
         if !req.tools.is_empty() {
             let tools: Vec<Value> = req
@@ -129,7 +161,7 @@ impl OpenAiCompatProvider {
                 .collect();
             payload["tools"] = Value::Array(tools);
             payload["tool_choice"] = json!("auto");
-        } else if use_json_format && req.json_mode {
+        } else if opts.use_json_format && req.json_mode {
             payload["response_format"] = json!({ "type": "json_object" });
         }
 
@@ -178,38 +210,60 @@ fn encode_message(m: &Message) -> Value {
 impl LlmProvider for OpenAiCompatProvider {
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse> {
         let url = format!("{}/chat/completions", self.base_url);
-        let payload = self.build_payload(req, true);
+        let mut opts = PayloadOptions {
+            use_json_format: true,
+            include_thinking: true,
+            use_max_completion_tokens: self.label == "openai" && req.thinking_level.is_some(),
+        };
 
-        let resp = send_with_retry(self.label, || self.client.post(&url).json(&payload))
-            .await
-            .with_context(|| {
-                if self.base_url.contains("localhost") || self.base_url.contains("127.0.0.1") {
-                    format!(
-                        "Failed to connect to local LLM server at {}. Make sure Ollama, LM Studio, or your local OpenAI-compatible server is running.",
-                        self.base_url
-                    )
-                } else {
-                    format!("HTTP request to {} failed", url)
-                }
-            })?;
+        let resp = loop {
+            let payload = self.build_payload(req, opts);
+            let resp = send_with_retry(self.label, || self.client.post(&url).json(&payload))
+                .await
+                .with_context(|| {
+                    if self.base_url.contains("localhost") || self.base_url.contains("127.0.0.1") {
+                        format!(
+                            "Failed to connect to local LLM server at {}. Make sure Ollama, LM Studio, or your local OpenAI-compatible server is running.",
+                            self.base_url
+                        )
+                    } else {
+                        format!("HTTP request to {} failed", url)
+                    }
+                })?;
 
-        // Some local servers reject response_format: json_object; retry cleanly without it.
-        let resp =
-            if resp.status() == StatusCode::BAD_REQUEST && req.json_mode && req.tools.is_empty() {
+            // Some local or non-reasoning endpoints reject response_format, reasoning_effort,
+            // or max_completion_tokens; strip the unsupported parameter and retry cleanly.
+            if resp.status() == StatusCode::BAD_REQUEST {
                 let err_body = resp.text().await.unwrap_or_default();
-                if err_body.to_ascii_lowercase().contains("response_format") {
-                    let fallback_payload = self.build_payload(req, false);
-                    send_with_retry(self.label, || {
-                        self.client.post(&url).json(&fallback_payload)
-                    })
-                    .await
-                    .with_context(|| format!("Fallback HTTP request to {} failed", url))?
-                } else {
-                    anyhow::bail!("{} API returned 400 Bad Request: {}", self.label, err_body);
+                let err_lower = err_body.to_ascii_lowercase();
+
+                if opts.use_json_format
+                    && req.json_mode
+                    && req.tools.is_empty()
+                    && err_lower.contains("response_format")
+                {
+                    opts.use_json_format = false;
+                    continue;
                 }
-            } else {
-                resp
-            };
+
+                if opts.include_thinking
+                    && req.thinking_level.is_some()
+                    && err_lower.contains("reasoning_effort")
+                {
+                    opts.include_thinking = false;
+                    continue;
+                }
+
+                if opts.use_max_completion_tokens && err_lower.contains("max_completion_tokens") {
+                    opts.use_max_completion_tokens = false;
+                    continue;
+                }
+
+                anyhow::bail!("{} API returned 400 Bad Request: {}", self.label, err_body);
+            }
+
+            break resp;
+        };
 
         let status = resp.status();
         if !status.is_success() {
@@ -242,6 +296,7 @@ impl LlmProvider for OpenAiCompatProvider {
                     id: tc.id.unwrap_or_else(|| format!("call_{i}")),
                     name: tc.function.name,
                     arguments,
+                    thought_signature: None,
                 }
             })
             .collect();
@@ -262,6 +317,7 @@ impl LlmProvider for OpenAiCompatProvider {
         Ok(CompletionResponse {
             content: choice.message.content.unwrap_or_default(),
             tool_calls,
+            thinking_blocks: Vec::new(),
             usage,
         })
     }
@@ -317,6 +373,7 @@ mod tests {
                 temperature: 0.2,
                 max_tokens: 1024,
                 json_mode: false,
+                thinking_level: None,
             })
             .await
             .unwrap();
@@ -393,6 +450,7 @@ mod tests {
                 temperature: 0.1,
                 max_tokens: 256,
                 json_mode: false,
+                thinking_level: None,
             })
             .await
             .unwrap();
@@ -439,6 +497,7 @@ mod tests {
                 temperature: 0.1,
                 max_tokens: 256,
                 json_mode: false,
+                thinking_level: None,
             })
             .await
             .unwrap_err();
@@ -483,6 +542,7 @@ mod tests {
                 temperature: 0.1,
                 max_tokens: 256,
                 json_mode: false,
+                thinking_level: None,
             })
             .await
             .unwrap();
@@ -494,5 +554,261 @@ mod tests {
                 output_tokens: 75,
             })
         );
+    }
+
+    #[test]
+    fn serializes_reasoning_effort_and_omits_when_unset() {
+        let cloud = OpenAiCompatProvider::new(
+            "openai",
+            "https://api.openai.com/v1",
+            Some("sk-test".into()),
+            30,
+            false,
+        )
+        .unwrap();
+        let local =
+            OpenAiCompatProvider::new("ollama", "http://localhost:11434/v1", None, 30, false)
+                .unwrap();
+
+        let make_req = |thinking_level| CompletionRequest {
+            model: "gpt-6.2-sol".into(),
+            messages: vec![Message::user("inspect")],
+            tools: vec![],
+            temperature: 0.2,
+            max_tokens: 2048,
+            json_mode: false,
+            thinking_level,
+        };
+
+        let default_opts = |use_max_completion_tokens| PayloadOptions {
+            use_json_format: true,
+            include_thinking: true,
+            use_max_completion_tokens,
+        };
+
+        // Omitted cleanly when unset for both cloud and local servers.
+        let cloud_unset = cloud.build_payload(&make_req(None), default_opts(false));
+        assert!(cloud_unset.get("reasoning_effort").is_none());
+        assert!(cloud_unset.get("temperature").is_some());
+        assert_eq!(cloud_unset["max_tokens"], json!(2048));
+        assert!(cloud_unset.get("max_completion_tokens").is_none());
+
+        let local_unset = local.build_payload(&make_req(None), default_opts(false));
+        assert!(local_unset.get("reasoning_effort").is_none());
+        assert!(local_unset.get("temperature").is_some());
+        assert_eq!(local_unset["max_tokens"], json!(2048));
+
+        let off = cloud.build_payload(&make_req(Some(ThinkingLevel::Off)), default_opts(true));
+        assert_eq!(off["reasoning_effort"], json!("none"));
+        assert!(off.get("temperature").is_some());
+        assert_eq!(off["max_completion_tokens"], json!(2048));
+        assert!(off.get("max_tokens").is_none());
+
+        for (level, expected) in [
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+        ] {
+            let payload = cloud.build_payload(&make_req(Some(level)), default_opts(true));
+            assert_eq!(payload["reasoning_effort"], json!(expected));
+            assert_eq!(payload["max_completion_tokens"], json!(2048));
+            assert!(payload.get("max_tokens").is_none());
+            assert!(
+                payload.get("temperature").is_none(),
+                "temperature must be omitted when OpenAI reasoning_effort is active"
+            );
+        }
+
+        // Local servers keep max_tokens even if thinking_level is explicitly set.
+        let local_high =
+            local.build_payload(&make_req(Some(ThinkingLevel::High)), default_opts(false));
+        assert_eq!(local_high["max_tokens"], json!(2048));
+        assert!(local_high.get("max_completion_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn sends_reasoning_effort_on_wire_for_openai_and_omits_for_local_when_unset() {
+        use wiremock::matchers::body_partial_json;
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(json!({
+                "model": "gpt-6.2-sol",
+                "reasoning_effort": "high",
+                "max_completion_tokens": 4096
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "ok-cloud" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cloud = OpenAiCompatProvider::new(
+            "openai",
+            format!("{}/v1", server.uri()),
+            Some("test-key".into()),
+            30,
+            false,
+        )
+        .unwrap();
+
+        let resp = cloud
+            .complete(&CompletionRequest {
+                model: "gpt-6.2-sol".into(),
+                messages: vec![Message::user("scout")],
+                tools: vec![],
+                temperature: 0.25,
+                max_tokens: 4096,
+                json_mode: false,
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.content, "ok-cloud");
+
+        let local_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "ok-local" } }]
+            })))
+            .expect(1)
+            .mount(&local_server)
+            .await;
+
+        let local = OpenAiCompatProvider::new(
+            "ollama",
+            format!("{}/v1", local_server.uri()),
+            None,
+            30,
+            false,
+        )
+        .unwrap();
+
+        let resp = local
+            .complete(&CompletionRequest {
+                model: "qwen2.5-coder:14b".into(),
+                messages: vec![Message::user("scout")],
+                tools: vec![],
+                temperature: 0.2,
+                max_tokens: 1024,
+                json_mode: false,
+                thinking_level: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.content, "ok-local");
+
+        let received = local_server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[tokio::test]
+    async fn retries_without_reasoning_effort_when_local_server_rejects_it() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("unknown field `reasoning_effort` in request"),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "fallback-ok" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let local =
+            OpenAiCompatProvider::new("ollama", format!("{}/v1", server.uri()), None, 30, false)
+                .unwrap();
+
+        let resp = local
+            .complete(&CompletionRequest {
+                model: "qwen2.5-coder:14b".into(),
+                messages: vec![Message::user("scout")],
+                tools: vec![],
+                temperature: 0.2,
+                max_tokens: 1024,
+                json_mode: false,
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content, "fallback-ok");
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        let second_body: Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert!(second_body.get("reasoning_effort").is_none());
+        assert!(second_body.get("temperature").is_some());
+    }
+
+    #[tokio::test]
+    async fn keeps_max_completion_tokens_when_openai_rejects_reasoning_effort_value() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string(
+                    "Unsupported value: 'reasoning_effort' does not support 'none'",
+                ),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "openai-fallback-ok" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let openai = OpenAiCompatProvider::new(
+            "openai",
+            format!("{}/v1", server.uri()),
+            Some("test-key".into()),
+            30,
+            false,
+        )
+        .unwrap();
+
+        let resp = openai
+            .complete(&CompletionRequest {
+                model: "gpt-6.3-astra".into(),
+                messages: vec![Message::user("scout")],
+                tools: vec![],
+                temperature: 0.2,
+                max_tokens: 4096,
+                json_mode: false,
+                thinking_level: Some(ThinkingLevel::Off),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content, "openai-fallback-ok");
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        let second_body: Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert!(second_body.get("reasoning_effort").is_none());
+        assert_eq!(second_body["max_completion_tokens"], json!(4096));
+        assert!(second_body.get("max_tokens").is_none());
     }
 }

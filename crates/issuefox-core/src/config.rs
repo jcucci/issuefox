@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -5,6 +6,62 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingLevel {
+    #[serde(alias = "none", alias = "disabled")]
+    Off,
+    Low,
+    #[serde(alias = "med")]
+    Medium,
+    High,
+}
+
+impl FromStr for ThinkingLevel {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Ok(Self::Off),
+            "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            other => anyhow::bail!(
+                "Unknown thinking level '{other}'. Valid levels: off, low, medium, high"
+            ),
+        }
+    }
+}
+
+impl ThinkingLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Adds output-token headroom for internal reasoning tokens, which count against
+    /// `maxOutputTokens` / `max_tokens` / `max_completion_tokens` on Gemini, Anthropic,
+    /// and OpenAI.
+    pub fn output_token_budget(level: Option<Self>, base_max_tokens: u32) -> u32 {
+        match level {
+            None | Some(Self::Off) => base_max_tokens,
+            Some(Self::Low) => base_max_tokens.saturating_add(4_096),
+            Some(Self::Medium) => base_max_tokens.saturating_add(8_192),
+            Some(Self::High) => base_max_tokens.saturating_add(16_384),
+        }
+    }
+}
+
+impl fmt::Display for ThinkingLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -177,6 +234,8 @@ pub struct ProviderConfig {
     pub kind: ProviderKind,
     pub model: Option<String>,
     pub scorer_model: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub scorer_thinking_level: Option<ThinkingLevel>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
     pub max_tool_turns: usize,
@@ -233,6 +292,8 @@ pub struct ScanOverrides {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub scorer_model: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub scorer_thinking_level: Option<ThinkingLevel>,
     pub max_turns: Option<usize>,
     pub no_tools: bool,
     pub timeout_secs: Option<u64>,
@@ -253,6 +314,8 @@ impl Default for ProviderConfig {
             kind: ProviderKind::Antigravity,
             model: None,
             scorer_model: None,
+            thinking_level: None,
+            scorer_thinking_level: None,
             base_url: None,
             api_key_env: None,
             max_tool_turns: 6,
@@ -341,6 +404,8 @@ struct PartialProviderConfig {
     kind: Option<ProviderKind>,
     model: Option<String>,
     scorer_model: Option<String>,
+    thinking_level: Option<ThinkingLevel>,
+    scorer_thinking_level: Option<ThinkingLevel>,
     base_url: Option<String>,
     api_key_env: Option<String>,
     max_tool_turns: Option<usize>,
@@ -414,6 +479,14 @@ impl ProviderConfig {
         self.kind.default_scorer_model().to_string()
     }
 
+    pub fn resolved_thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level
+    }
+
+    pub fn resolved_scorer_thinking_level(&self) -> Option<ThinkingLevel> {
+        self.scorer_thinking_level.or(self.thinking_level)
+    }
+
     pub fn wants_dynamic_latest(&self) -> bool {
         self.resolve_latest
             || self
@@ -477,6 +550,16 @@ impl Config {
         {
             config.provider.base_url = Some(base_url);
         }
+        if let Ok(level_str) = std::env::var("ISSUEFOX_THINKING_LEVEL")
+            && let Ok(level) = ThinkingLevel::from_str(&level_str)
+        {
+            config.provider.thinking_level = Some(level);
+        }
+        if let Ok(level_str) = std::env::var("ISSUEFOX_SCORER_THINKING_LEVEL")
+            && let Ok(level) = ThinkingLevel::from_str(&level_str)
+        {
+            config.provider.scorer_thinking_level = Some(level);
+        }
 
         Ok(config)
     }
@@ -500,6 +583,12 @@ impl Config {
             }
             if let Some(v) = p.scorer_model {
                 self.provider.scorer_model = Some(v);
+            }
+            if let Some(v) = p.thinking_level {
+                self.provider.thinking_level = Some(v);
+            }
+            if let Some(v) = p.scorer_thinking_level {
+                self.provider.scorer_thinking_level = Some(v);
             }
             if let Some(v) = p.base_url {
                 self.provider.base_url = Some(v);
@@ -600,6 +689,12 @@ impl Config {
         if let Some(ref scorer_model) = ov.scorer_model {
             self.provider.scorer_model = Some(scorer_model.clone());
         }
+        if let Some(level) = ov.thinking_level {
+            self.provider.thinking_level = Some(level);
+        }
+        if let Some(level) = ov.scorer_thinking_level {
+            self.provider.scorer_thinking_level = Some(level);
+        }
         if let Some(turns) = ov.max_turns {
             self.provider.max_tool_turns = turns;
         }
@@ -651,6 +746,8 @@ impl Config {
 kind = "antigravity"
 model = "gemini-4-neon"                # Or set "latest" to resolve dynamically via models.dev
 scorer_model = "gemini-4-hydrogen"     # Fast/calibrated Stage 2 Skeptic model
+# thinking_level = "high"              # Reasoning effort: off | low | medium | high (omitted when unset)
+# scorer_thinking_level = "low"        # Optional Stage 2 Skeptic override (defaults to thinking_level)
 # base_url = "http://localhost:11434/v1" # Override for Ollama, LM Studio, llama.cpp, vLLM, etc.
 # api_key_env = "GEMINI_API_KEY"       # Optional for local providers
 max_tool_turns = 6
@@ -753,5 +850,95 @@ max_create = 2
             "claude-haiku-5-5"
         );
         assert_eq!(ProviderKind::Openai.default_model(), "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn parses_thinking_level_from_toml_and_overrides() {
+        assert_eq!(ThinkingLevel::from_str("off").unwrap(), ThinkingLevel::Off);
+        assert_eq!(ThinkingLevel::from_str("LOW").unwrap(), ThinkingLevel::Low);
+        assert_eq!(
+            ThinkingLevel::from_str("medium").unwrap(),
+            ThinkingLevel::Medium
+        );
+        assert_eq!(
+            ThinkingLevel::from_str("high").unwrap(),
+            ThinkingLevel::High
+        );
+        assert!(ThinkingLevel::from_str("turbo").is_err());
+
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join(".issuefox.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[provider]
+kind = "antigravity"
+thinking_level = "high"
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = Config::load(dir.path(), Some(&cfg_path)).unwrap();
+        assert_eq!(
+            cfg.provider.resolved_thinking_level(),
+            Some(ThinkingLevel::High)
+        );
+        // Scorer falls back to thinking_level when scorer_thinking_level is unset.
+        assert_eq!(
+            cfg.provider.resolved_scorer_thinking_level(),
+            Some(ThinkingLevel::High)
+        );
+
+        // CLI overrides update Scout and Skeptic independently.
+        cfg.apply_overrides(&ScanOverrides {
+            thinking_level: Some(ThinkingLevel::Medium),
+            scorer_thinking_level: Some(ThinkingLevel::Low),
+            ..ScanOverrides::default()
+        });
+        assert_eq!(
+            cfg.provider.resolved_thinking_level(),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(
+            cfg.provider.resolved_scorer_thinking_level(),
+            Some(ThinkingLevel::Low)
+        );
+
+        // Default config leaves thinking levels unset (clean for local servers).
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.provider.resolved_thinking_level(), None);
+        assert_eq!(default_cfg.provider.resolved_scorer_thinking_level(), None);
+
+        // Serde aliases match FromStr aliases in TOML.
+        let alias_partial: PartialConfig = toml::from_str(
+            r#"
+[provider]
+thinking_level = "med"
+scorer_thinking_level = "none"
+"#,
+        )
+        .unwrap();
+        let mut alias_cfg = Config::default();
+        alias_cfg.apply_partial(alias_partial);
+        assert_eq!(
+            alias_cfg.provider.resolved_thinking_level(),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(
+            alias_cfg.provider.resolved_scorer_thinking_level(),
+            Some(ThinkingLevel::Off)
+        );
+
+        // Output token budget adds reasoning headroom only for active thinking levels.
+        assert_eq!(ThinkingLevel::output_token_budget(None, 4096), 4096);
+        assert_eq!(
+            ThinkingLevel::output_token_budget(Some(ThinkingLevel::Off), 4096),
+            4096
+        );
+        assert!(ThinkingLevel::output_token_budget(Some(ThinkingLevel::Low), 4096) > 4096);
+        assert!(
+            ThinkingLevel::output_token_budget(Some(ThinkingLevel::High), 4096)
+                > ThinkingLevel::output_token_budget(Some(ThinkingLevel::Medium), 4096)
+        );
     }
 }

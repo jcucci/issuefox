@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::config::ThinkingLevel;
 use crate::git::truncate_str;
 use crate::llm::{CompletionRequest, LlmProvider, Message, TokenUsage, extract_json_payload};
 use crate::scoring::{CandidateIssue, SkepticRating};
@@ -21,6 +22,7 @@ pub struct SkepticResult {
 pub async fn run_skeptic(
     provider: &dyn LlmProvider,
     model: &str,
+    thinking_level: Option<ThinkingLevel>,
     candidates: &[CandidateIssue],
     issues: &[ExistingIssue],
     dismissals: &DismissalStore,
@@ -40,8 +42,9 @@ pub async fn run_skeptic(
         messages: vec![Message::system(system_prompt), Message::user(user_prompt)],
         tools: Vec::new(),
         temperature: 0.1,
-        max_tokens: 3072,
+        max_tokens: ThinkingLevel::output_token_budget(thinking_level, 3072),
         json_mode: true,
+        thinking_level,
     };
 
     let resp = provider

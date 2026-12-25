@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
-use crate::config::{ProviderConfig, ProviderKind, WireProtocol};
+use crate::config::{ProviderConfig, ProviderKind, ThinkingLevel, WireProtocol};
 
 pub(crate) const LLM_MAX_RETRIES: u32 = 3;
 pub(crate) const LLM_BASE_BACKOFF: Duration = Duration::from_secs(1);
@@ -42,6 +42,10 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    /// Provider-opaque signature attached to a tool call (e.g., Gemini `thoughtSignature`)
+    /// that must be echoed back verbatim on subsequent turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +54,10 @@ pub struct Message {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    /// Provider-opaque thinking/reasoning blocks (e.g., Anthropic `thinking` /
+    /// `redacted_thinking` blocks with signatures) to replay unmodified on assistant turns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_blocks: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +70,7 @@ impl Message {
             role: Role::System,
             content: content.into(),
             tool_calls: Vec::new(),
+            thinking_blocks: Vec::new(),
             tool_call_id: None,
             tool_name: None,
         }
@@ -72,6 +81,7 @@ impl Message {
             role: Role::User,
             content: content.into(),
             tool_calls: Vec::new(),
+            thinking_blocks: Vec::new(),
             tool_call_id: None,
             tool_name: None,
         }
@@ -82,9 +92,15 @@ impl Message {
             role: Role::Assistant,
             content: content.into(),
             tool_calls,
+            thinking_blocks: Vec::new(),
             tool_call_id: None,
             tool_name: None,
         }
+    }
+
+    pub fn with_thinking_blocks(mut self, thinking_blocks: Vec<Value>) -> Self {
+        self.thinking_blocks = thinking_blocks;
+        self
     }
 
     pub fn tool_result(
@@ -96,6 +112,7 @@ impl Message {
             role: Role::Tool,
             content: content.into(),
             tool_calls: Vec::new(),
+            thinking_blocks: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             tool_name: Some(tool_name.into()),
         }
@@ -110,6 +127,7 @@ pub struct CompletionRequest {
     pub temperature: f32,
     pub max_tokens: u32,
     pub json_mode: bool,
+    pub thinking_level: Option<ThinkingLevel>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +168,7 @@ impl AddAssign for TokenUsage {
 pub struct CompletionResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+    pub thinking_blocks: Vec<Value>,
     pub usage: Option<TokenUsage>,
 }
 
