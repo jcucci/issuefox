@@ -407,6 +407,22 @@ mod tests {
             })
         }
 
+        async fn comment_on_issue(
+            &self,
+            number: u64,
+            body: &str,
+        ) -> Result<crate::tracker::IssueComment> {
+            let mut guard = self.comments.lock().unwrap();
+            guard.push((number, body.to_string()));
+            let id = 700 + guard.len() as u64;
+            Ok(crate::tracker::IssueComment {
+                id,
+                issue_number: number,
+                html_url: format!("https://github.com/o/r/issues/{number}#issuecomment-{id}"),
+                deduplicated: false,
+            })
+        }
+
         async fn upsert_pr_comment(&self, pr_number: u64, body: &str) -> Result<PrComment> {
             let mut guard = self.comments.lock().unwrap();
             let updated = guard.iter().any(|(pr, _)| *pr == pr_number);

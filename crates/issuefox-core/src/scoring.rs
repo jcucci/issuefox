@@ -138,16 +138,33 @@ pub fn format_fingerprint_marker(fp: &str) -> String {
     format!("{FINGERPRINT_PREFIX}{fp}{FINGERPRINT_SUFFIX}")
 }
 
-pub fn extract_fingerprint_marker(body: &str) -> Option<String> {
-    let start = body.find(FINGERPRINT_PREFIX)?;
-    let rest = &body[start + FINGERPRINT_PREFIX.len()..];
-    let end = rest.find(FINGERPRINT_SUFFIX)?;
-    let fp = rest[..end].trim();
-    if fp.is_empty() {
+fn parse_standalone_fingerprint_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix(FINGERPRINT_PREFIX)?;
+    let fp = rest.strip_suffix(FINGERPRINT_SUFFIX)?.trim();
+    if fp.is_empty() || fp.contains(FINGERPRINT_SUFFIX) {
         None
     } else {
-        Some(fp.to_string())
+        Some(fp)
     }
+}
+
+pub fn extract_fingerprint_marker(body: &str) -> Option<String> {
+    body.lines()
+        .rev()
+        .find_map(parse_standalone_fingerprint_line)
+        .map(str::to_string)
+}
+
+pub fn has_fingerprint_marker(body: &str, fingerprint: &str) -> bool {
+    let target = fingerprint.trim();
+    if target.is_empty() {
+        return false;
+    }
+
+    body.lines()
+        .filter_map(parse_standalone_fingerprint_line)
+        .any(|fp| fp == target)
 }
 
 pub fn combine_and_filter(
@@ -208,7 +225,7 @@ pub fn combine_and_filter(
             why_it_matters: cand.why_it_matters.trim().to_string(),
             evidence: cand.evidence,
             acceptance_criteria: cand.acceptance_criteria,
-            related_issue: cand.related_issue,
+            related_issue: cand.related_issue.filter(|&n| n >= 1),
             human_value,
             ai_readiness,
             quadrant,
@@ -274,6 +291,52 @@ pub fn render_issue_body(
     out
 }
 
+pub fn render_issue_comment_body(
+    suggestion: &ScoredSuggestion,
+    head_sha: &str,
+    scope_label: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("### Follow-up: {}\n\n", suggestion.title));
+    out.push_str(&suggestion.summary);
+
+    if !suggestion.why_it_matters.is_empty() {
+        out.push_str("\n\n#### Why It Matters\n\n");
+        out.push_str(&suggestion.why_it_matters);
+    }
+
+    if !suggestion.evidence.is_empty() {
+        out.push_str("\n\n#### Code References\n\n");
+        for ev in &suggestion.evidence {
+            out.push_str(&format!("- `{ev}`\n"));
+        }
+    }
+
+    if !suggestion.acceptance_criteria.is_empty() {
+        out.push_str("\n\n#### Suggested Acceptance Criteria\n\n");
+        for ac in &suggestion.acceptance_criteria {
+            let cleaned = ac.trim_start_matches("- [ ] ").trim_start_matches("- ");
+            out.push_str(&format!("- [ ] {cleaned}\n"));
+        }
+    }
+
+    out.push_str("\n---\n");
+    out.push_str(&format!(
+        "_Scouted by **issuefox** on `{head_sha}` ({scope_label}) · Category: `{}` · Human Value: **{}/10** · AI Readiness: **{}/10** · **{}**_\n",
+        suggestion.category,
+        suggestion.human_value,
+        suggestion.ai_readiness,
+        suggestion.quadrant.display_name(),
+    ));
+    if !suggestion.witty_rationale.is_empty() {
+        out.push_str(&format!("> {}\n", suggestion.witty_rationale));
+    }
+    out.push('\n');
+    out.push_str(&format_fingerprint_marker(&suggestion.fingerprint));
+    out.push('\n');
+    out
+}
+
 pub fn build_issue_labels(base_labels: &[String], suggestion: &ScoredSuggestion) -> Vec<String> {
     let mut labels = base_labels.to_vec();
     if !suggestion.category.is_empty()
@@ -321,6 +384,71 @@ mod tests {
             extract_fingerprint_marker(&body).as_deref(),
             Some("a1b2c3d4e5f60708")
         );
+        assert!(has_fingerprint_marker(&body, "a1b2c3d4e5f60708"));
+        assert!(!has_fingerprint_marker(&body, "a1b2c3d4"));
+        assert!(!has_fingerprint_marker(&body, ""));
+
+        let multi = format!(
+            "First\n{}\nSecond\n{}\n",
+            format_fingerprint_marker("1111111111111111"),
+            format_fingerprint_marker("2222222222222222")
+        );
+        assert_eq!(
+            extract_fingerprint_marker(&multi).as_deref(),
+            Some("2222222222222222")
+        );
+        assert!(has_fingerprint_marker(&multi, "1111111111111111"));
+        assert!(has_fingerprint_marker(&multi, "2222222222222222"));
+        assert!(!has_fingerprint_marker(&multi, "3333333333333333"));
+
+        // Inline/quoted markers in prose must not be extracted or treated as real markers.
+        let quoted = format!(
+            "Discussing `{}` inline\n\n{}\n",
+            format_fingerprint_marker("quoted0000000000"),
+            format_fingerprint_marker("real999999999999")
+        );
+        assert_eq!(
+            extract_fingerprint_marker(&quoted).as_deref(),
+            Some("real999999999999")
+        );
+        assert!(!has_fingerprint_marker(&quoted, "quoted0000000000"));
+        assert!(has_fingerprint_marker(&quoted, "real999999999999"));
+
+        let inline_only = format!("See `{}` in tests", format_fingerprint_marker("quoted1234"));
+        assert_eq!(extract_fingerprint_marker(&inline_only), None);
+        assert!(!has_fingerprint_marker(&inline_only, "quoted1234"));
+    }
+
+    #[test]
+    fn renders_issue_comment_body_with_evidence_and_fingerprint() {
+        let suggestion = ScoredSuggestion {
+            title: "Document reproduction path for timeout flake".into(),
+            category: "bug".into(),
+            summary: "New retries expose the timeout path under slow networks.".into(),
+            why_it_matters: "Makes #42 reliably reproducible in CI.".into(),
+            evidence: vec!["src/http.rs:42-60 (send_with_retry)".into()],
+            acceptance_criteria: vec!["- [ ] Add regression test with delayed mock".into()],
+            related_issue: Some(42),
+            human_value: 8,
+            ai_readiness: 9,
+            quadrant: Quadrant::PrimeBotSnack,
+            witty_rationale: "Repro beats guesswork every time.".into(),
+            critique_notes: "Concrete follow-up.".into(),
+            fingerprint: "deadbeef12345678".into(),
+        };
+
+        let body = render_issue_comment_body(&suggestion, "abc1234", "range main..HEAD");
+        assert!(body.contains("### Follow-up: Document reproduction path for timeout flake"));
+        assert!(body.contains("#### Why It Matters"));
+        assert!(body.contains("- `src/http.rs:42-60 (send_with_retry)`"));
+        assert!(body.contains("- [ ] Add regression test with delayed mock"));
+        assert!(body.contains("Category: `bug`"));
+        assert!(body.contains("> Repro beats guesswork every time."));
+        assert_eq!(
+            extract_fingerprint_marker(&body).as_deref(),
+            Some("deadbeef12345678")
+        );
+        assert!(has_fingerprint_marker(&body, "deadbeef12345678"));
     }
 
     #[test]
@@ -333,7 +461,7 @@ mod tests {
             why_it_matters: "Hangs CI".into(),
             evidence: vec!["src/client.rs:10-25 (fetch)".into()],
             acceptance_criteria: vec!["Set 30s timeout".into()],
-            related_issue: None,
+            related_issue: Some(0),
         };
         let c2 = CandidateIssue {
             id: "c2".into(),
@@ -383,6 +511,7 @@ mod tests {
         );
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].quadrant, Quadrant::PrimeBotSnack);
+        assert_eq!(results[0].related_issue, None);
 
         // If an existing issue already carries c1's fingerprint, it must be filtered out
         let existing = vec![ExistingIssue {
