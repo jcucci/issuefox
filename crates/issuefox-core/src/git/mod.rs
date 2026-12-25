@@ -136,6 +136,115 @@ pub fn parse_github_remote(url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
+pub fn detect_gitlab_project(root: &Path, api_base_url: Option<&str>) -> Option<String> {
+    let url = run_git(root, &["remote", "get-url", "origin"]).ok()?;
+    let (expected_host, path_prefix) = api_base_url
+        .and_then(extract_gitlab_url_base)
+        .map(|(h, p)| (Some(h), p))
+        .unwrap_or((None, None));
+    parse_gitlab_remote_with_prefix(url.trim(), expected_host.as_deref(), path_prefix.as_deref())
+}
+
+fn extract_gitlab_url_base(url: &str) -> Option<(String, Option<String>)> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let (authority, path) = match after_scheme.split_once('/') {
+        Some((auth, p)) => (auth, p),
+        None => (after_scheme, ""),
+    };
+    let host_port = authority.rsplit('@').next()?;
+    let host = host_port.split(':').next()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+
+    let stripped = path
+        .trim_matches('/')
+        .strip_suffix("/api/v4")
+        .or_else(|| {
+            if path.trim_matches('/') == "api/v4" {
+                Some("")
+            } else {
+                None
+            }
+        })
+        .unwrap_or(path.trim_matches('/'))
+        .trim_matches('/');
+
+    let prefix = if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    };
+    Some((host.to_ascii_lowercase(), prefix))
+}
+
+pub fn parse_gitlab_remote(url: &str, expected_host: Option<&str>) -> Option<String> {
+    parse_gitlab_remote_with_prefix(url, expected_host, None)
+}
+
+fn parse_gitlab_remote_with_prefix(
+    url: &str,
+    expected_host: Option<&str>,
+    path_prefix: Option<&str>,
+) -> Option<String> {
+    let cleaned = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let target_host = expected_host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "gitlab.com".to_string());
+
+    let (host, path_part, is_http) = if let Some(rest) = cleaned.strip_prefix("ssh://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit('@').next()?;
+        let host = host_port.split(':').next()?;
+        (host, path, false)
+    } else if let Some(rest) = cleaned
+        .strip_prefix("https://")
+        .or_else(|| cleaned.strip_prefix("http://"))
+    {
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit('@').next()?;
+        let host = host_port.split(':').next()?;
+        (host, path, true)
+    } else if let Some((left, path)) = cleaned.split_once(':') {
+        // SCP-like SSH syntax: git@gitlab.com:group/subgroup/project
+        let host = left.rsplit('@').next()?;
+        if host.contains('/') {
+            return None;
+        }
+        (host, path, false)
+    } else {
+        return None;
+    };
+
+    if !host.eq_ignore_ascii_case(&target_host) {
+        return None;
+    }
+
+    let mut path_trimmed = path_part.trim_start_matches('/');
+    if is_http
+        && let Some(prefix) = path_prefix
+            .map(|p| p.trim_matches('/'))
+            .filter(|p| !p.is_empty())
+        && let Some(rest) = path_trimmed
+            .strip_prefix(prefix)
+            .and_then(|r| r.strip_prefix('/'))
+    {
+        path_trimmed = rest;
+    }
+
+    let segments: Vec<&str> = path_trimmed.split('/').map(str::trim).collect();
+    if segments.len() < 2 || segments.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+
+    Some(segments.join("/"))
+}
+
 pub fn detect_default_base_ref(root: &Path) -> Option<String> {
     if let Ok(sym) = run_git(
         root,
@@ -524,6 +633,14 @@ pub fn redact_secrets(input: &str) -> String {
                 "[REDACTED_GITHUB_PAT]",
             ),
             (
+                Regex::new(r"\bglpat-[A-Za-z0-9_-]{20,}\b").unwrap(),
+                "[REDACTED_GITLAB_TOKEN]",
+            ),
+            (
+                Regex::new(r"\blin_api_[A-Za-z0-9]{20,}\b").unwrap(),
+                "[REDACTED_LINEAR_KEY]",
+            ),
+            (
                 Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
                 "[REDACTED_AWS_KEY]",
             ),
@@ -615,14 +732,58 @@ mod tests {
     }
 
     #[test]
+    fn parses_gitlab_remote_urls_including_subgroups_and_self_hosted() {
+        assert_eq!(
+            parse_gitlab_remote("git@gitlab.com:acme/platform/service.git", None),
+            Some("acme/platform/service".to_string())
+        );
+        assert_eq!(
+            parse_gitlab_remote("https://gitlab.com/acme/service.git", None),
+            Some("acme/service".to_string())
+        );
+        assert_eq!(
+            parse_gitlab_remote("ssh://git@gitlab.com:2222/acme/sub/repo.git", None),
+            Some("acme/sub/repo".to_string())
+        );
+        assert_eq!(
+            parse_gitlab_remote(
+                "https://gitlab.corp.internal/eng/core/api.git",
+                Some("gitlab.corp.internal")
+            ),
+            Some("eng/core/api".to_string())
+        );
+        assert_eq!(
+            parse_gitlab_remote("git@github.com:octo/demo.git", None),
+            None
+        );
+
+        // Self-hosted GitLab mounted under a relative URL subpath (/gitlab/api/v4).
+        let (host, prefix) =
+            extract_gitlab_url_base("https://corp.example.com/gitlab/api/v4").unwrap();
+        assert_eq!(host, "corp.example.com");
+        assert_eq!(prefix.as_deref(), Some("gitlab"));
+        assert_eq!(
+            parse_gitlab_remote_with_prefix(
+                "https://corp.example.com/gitlab/eng/core/api.git",
+                Some(&host),
+                prefix.as_deref()
+            ),
+            Some("eng/core/api".to_string())
+        );
+    }
+
+    #[test]
     fn redacts_common_secret_tokens() {
-        let sample =
-            "token=ghp_1234567890abcdefghij123456 key=sk-proj-abcdefghijklmnopqrstuvwxyz1234";
+        let sample = "token=ghp_1234567890abcdefghij123456 key=sk-proj-abcdefghijklmnopqrstuvwxyz1234 gl=glpat-abcdefghijklmnopqrstuv lin=lin_api_1234567890abcdefghij";
         let clean = redact_secrets(sample);
         assert!(clean.contains("[REDACTED_GITHUB_TOKEN]"));
         assert!(clean.contains("[REDACTED_API_KEY]"));
+        assert!(clean.contains("[REDACTED_GITLAB_TOKEN]"));
+        assert!(clean.contains("[REDACTED_LINEAR_KEY]"));
         assert!(!clean.contains("ghp_"));
         assert!(!clean.contains("sk-proj-"));
+        assert!(!clean.contains("glpat-"));
+        assert!(!clean.contains("lin_api_"));
     }
 
     #[test]

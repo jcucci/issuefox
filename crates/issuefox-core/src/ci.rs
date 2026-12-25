@@ -129,7 +129,7 @@ pub async fn run_ci_creation(
         } else {
             let tracker = tracker.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "CI auto-creation requires GitHub credentials (GITHUB_TOKEN) and repo slug, or pass --dry-run."
+                    "CI auto-creation requires configured tracker credentials and target (e.g. GITHUB_TOKEN + repo, GITLAB_TOKEN + project, or LINEAR_API_KEY + team), or pass --dry-run."
                 )
             })?;
             let issue = tracker.create_issue(&req).await?;
@@ -298,7 +298,7 @@ pub async fn post_pr_comment(
 
     let tracker = tracker.ok_or_else(|| {
         anyhow::anyhow!(
-            "PR comment mode requires GitHub credentials (GITHUB_TOKEN) and repo slug, or pass --dry-run."
+            "PR comment mode requires a configured GitHub or GitLab tracker (token + repo/project), or pass --dry-run."
         )
     })?;
 

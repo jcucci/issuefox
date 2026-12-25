@@ -51,7 +51,7 @@ impl fmt::Display for TriageAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Approve { dry_run: true } => write!(f, "Approve (dry-run preview)"),
-            Self::Approve { dry_run: false } => write!(f, "Approve & create GitHub issue"),
+            Self::Approve { dry_run: false } => write!(f, "Approve & create issue"),
             Self::MergeRelated {
                 issue_number,
                 dry_run: true,
@@ -399,7 +399,7 @@ fn parse_issue_number_input(raw: &str) -> std::result::Result<Option<u64>, Strin
 
 fn prompt_issue_number() -> PromptIssueResult {
     let prompt = Text::new("Target issue number (e.g. 42 or #42, leave empty to cancel):")
-        .with_help_message("Enter a GitHub issue number to append this suggestion as a comment")
+        .with_help_message("Enter an issue number to append this suggestion as a comment")
         .with_validator(|input: &str| match parse_issue_number_input(input) {
             Ok(_) => Ok(Validation::Valid),
             Err(msg) => Ok(Validation::Invalid(msg.into())),
@@ -473,7 +473,7 @@ async fn comment_or_preview(
 
     let tracker = tracker.ok_or_else(|| {
         anyhow::anyhow!(
-            "Cannot comment on GitHub issue without a configured GitHub token/repo (or run with --dry-run)."
+            "Cannot comment on issue without a configured issue tracker (or run with --dry-run)."
         )
     })?;
 
@@ -521,7 +521,7 @@ async fn create_or_preview(
 
     let tracker = tracker.ok_or_else(|| {
         anyhow::anyhow!(
-            "Cannot create GitHub issue without a configured GitHub token/repo (or run with --dry-run)."
+            "Cannot create issue without a configured issue tracker (or run with --dry-run)."
         )
     })?;
 

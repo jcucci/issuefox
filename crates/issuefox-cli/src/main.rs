@@ -14,12 +14,13 @@ use issuefox_core::ci::{
     CiCreationParams, ScanReport, format_cost_usd, format_token_count, post_pr_comment,
     render_json, render_markdown, run_ci_creation,
 };
-use issuefox_core::config::{Config, DEFAULT_CATALOG_URL, ProviderConfig, ProviderKind};
-use issuefox_core::git::{ScopeSelection, detect_github_repo, repo_root};
+use issuefox_core::config::{
+    Config, DEFAULT_CATALOG_URL, ProviderConfig, ProviderKind, TrackerKind,
+};
+use issuefox_core::git::{ScopeSelection, repo_root};
 use issuefox_core::pipeline::{ProgressEvent, ScanPipelineOptions, run_scan_pipeline};
 use issuefox_core::state::DismissalStore;
-use issuefox_core::tracker::IssueTracker;
-use issuefox_core::tracker::github::GitHubTracker;
+use issuefox_core::tracker::{IssueTracker, build_github_pr_tracker, build_tracker};
 use triage::{TriageParams, render_tty_report, run_interactive_triage};
 
 #[tokio::main]
@@ -266,28 +267,22 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
     });
     let show_tty_progress = format == OutputFormat::Tty;
 
-    let repo_slug = cfg
-        .github
-        .repo
-        .clone()
-        .or_else(|| detect_github_repo(&root));
-    let gh_token = GitHubTracker::resolve_token(&cfg.github.token_env);
-
-    let tracker: Option<GitHubTracker> = match (&repo_slug, args.no_issues) {
-        (Some(slug), false) => Some(GitHubTracker::new(
-            cfg.github.api_base_url.clone(),
-            slug.clone(),
-            gh_token,
-        )?),
-        (Some(slug), true) if !args.dry_run => Some(GitHubTracker::new(
-            cfg.github.api_base_url.clone(),
-            slug.clone(),
-            gh_token,
-        )?),
-        _ => None,
+    let tracker_name = cfg.tracker.kind.display_name();
+    let tracker = if args.no_issues && args.dry_run {
+        None
+    } else {
+        build_tracker(&cfg.tracker, &root)?
     };
+    let tracker_ref: Option<&dyn IssueTracker> = tracker.as_deref();
 
-    let tracker_ref: Option<&dyn IssueTracker> = tracker.as_ref().map(|t| t as &dyn IssueTracker);
+    // In hybrid setups (Linear issues + GitHub PRs), allow `--pr-comment` to target GitHub
+    // automatically when a GitHub repo is configured or auto-detected.
+    let pr_tracker = if pr_comment.is_some() && cfg.tracker.kind == TrackerKind::Linear {
+        build_github_pr_tracker(&cfg, &root)?
+    } else {
+        None
+    };
+    let pr_tracker_ref: Option<&dyn IssueTracker> = pr_tracker.as_deref().or(tracker_ref);
 
     let mut pipeline_out = run_scan_pipeline(
         &ScanPipelineOptions {
@@ -319,7 +314,7 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                         );
                     }
                     ProgressEvent::IssuesFetchWarning { message } => {
-                        eprintln!("warn: could not fetch GitHub issues ({message})");
+                        eprintln!("warn: could not fetch {tracker_name} issues ({message})");
                     }
                     _ => {}
                 }
@@ -381,11 +376,11 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                     );
                 }
                 ProgressEvent::IssuesFetched { count } => {
-                    eprintln!("   Loaded {count} existing GitHub issue(s) for deduplication");
+                    eprintln!("   Loaded {count} existing {tracker_name} issue(s) for deduplication");
                 }
                 ProgressEvent::IssuesFetchWarning { message } => {
                     eprintln!(
-                        "{} Could not fetch GitHub issues ({message}); continuing without tracker context.",
+                        "{} Could not fetch {tracker_name} issues ({message}); continuing without tracker context.",
                         "warn:".yellow().bold()
                     );
                 }
@@ -445,7 +440,7 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                 token_usage: pipeline_out.token_usage,
                 estimated_cost_usd: pipeline_out.estimated_cost_usd,
             };
-            post_and_log_pr_comment(&report, pr_number, tracker_ref).await?;
+            post_and_log_pr_comment(&report, pr_number, pr_tracker_ref).await?;
         }
         return Ok(());
     }
@@ -456,7 +451,7 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                 suggestions: &pipeline_out.suggestions,
                 existing_issues: &pipeline_out.existing_issues,
                 ci: &cfg.ci,
-                base_labels: &cfg.github.labels,
+                base_labels: &cfg.tracker.labels,
                 head_sha: &pipeline_out.scope.head_sha,
                 scope_label: &pipeline_out.scope.label,
                 dry_run: args.dry_run,
@@ -483,7 +478,7 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
         };
 
         if let Some(pr_number) = pr_comment {
-            post_and_log_pr_comment(&report, pr_number, tracker_ref).await?;
+            post_and_log_pr_comment(&report, pr_number, pr_tracker_ref).await?;
         }
 
         match format {
@@ -508,7 +503,7 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
             repo_root: &root,
             suggestions: &pipeline_out.suggestions,
             existing_issues: &pipeline_out.existing_issues,
-            base_labels: &cfg.github.labels,
+            base_labels: &cfg.tracker.labels,
             head_sha: &pipeline_out.scope.head_sha,
             scope_label: &pipeline_out.scope.label,
             dry_run: args.dry_run,

@@ -2,13 +2,13 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use issuefox_core::config::{ProviderKind, ScanOverrides, ThinkingLevel};
+use issuefox_core::config::{ProviderKind, ScanOverrides, ThinkingLevel, TrackerKind};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "issuefox",
     version,
-    about = "AI-driven codebase issue scout — scores, triages, and creates high-signal GitHub issues."
+    about = "AI-driven codebase issue scout — scores, triages, and creates high-signal follow-up issues."
 )]
 pub struct Cli {
     /// Path to an explicit config file (overrides .issuefox.toml discovery)
@@ -83,6 +83,23 @@ impl From<CliThinkingLevel> for ThinkingLevel {
             CliThinkingLevel::Low => ThinkingLevel::Low,
             CliThinkingLevel::Medium => ThinkingLevel::Medium,
             CliThinkingLevel::High => ThinkingLevel::High,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliTracker {
+    Github,
+    Gitlab,
+    Linear,
+}
+
+impl From<CliTracker> for TrackerKind {
+    fn from(value: CliTracker) -> Self {
+        match value {
+            CliTracker::Github => TrackerKind::Github,
+            CliTracker::Gitlab => TrackerKind::Gitlab,
+            CliTracker::Linear => TrackerKind::Linear,
         }
     }
 }
@@ -223,11 +240,23 @@ pub struct ScanArgs {
     #[arg(long)]
     pub timeout_secs: Option<u64>,
 
+    /// Issue tracker backend (github, gitlab, linear)
+    #[arg(long, value_enum)]
+    pub tracker: Option<CliTracker>,
+
     /// Override GitHub repository slug (owner/name)
     #[arg(long)]
     pub repo_slug: Option<String>,
 
-    /// Skip fetching existing GitHub issues (useful for offline or local-only dry runs)
+    /// Override GitLab project ID or namespace/project path
+    #[arg(long)]
+    pub gitlab_project: Option<String>,
+
+    /// Override Linear team key (e.g. ENG) or team UUID
+    #[arg(long)]
+    pub linear_team: Option<String>,
+
+    /// Skip fetching existing tracker issues (useful for offline or local-only dry runs)
     #[arg(long)]
     pub no_issues: bool,
 }
@@ -252,7 +281,10 @@ impl ScanArgs {
             include_low: self.include_low,
             ci_mode: self.ci,
             max_create: self.max_create,
+            tracker: self.tracker.map(Into::into),
             repo_slug: self.repo_slug.clone(),
+            gitlab_project: self.gitlab_project.clone(),
+            linear_team: self.linear_team.clone(),
         }
     }
 
@@ -368,5 +400,42 @@ mod tests {
         assert_eq!(ov.scorer_thinking_level, Some(ThinkingLevel::Low));
 
         assert!(Cli::try_parse_from(["issuefox", "scan", "--thinking", "invalid"]).is_err());
+    }
+
+    #[test]
+    fn parses_tracker_backend_and_target_flags() {
+        let gl = Cli::try_parse_from([
+            "issuefox",
+            "scan",
+            "--tracker",
+            "gitlab",
+            "--gitlab-project",
+            "acme/platform/api",
+        ])
+        .expect("should parse gitlab tracker flags");
+        let Commands::Scan(gl_scan) = gl.command else {
+            panic!("expected scan subcommand");
+        };
+        let gl_ov = gl_scan.to_overrides();
+        assert_eq!(gl_ov.tracker, Some(TrackerKind::Gitlab));
+        assert_eq!(gl_ov.gitlab_project.as_deref(), Some("acme/platform/api"));
+
+        let lin = Cli::try_parse_from([
+            "issuefox",
+            "scan",
+            "--tracker",
+            "linear",
+            "--linear-team",
+            "ENG",
+        ])
+        .expect("should parse linear tracker flags");
+        let Commands::Scan(lin_scan) = lin.command else {
+            panic!("expected scan subcommand");
+        };
+        let lin_ov = lin_scan.to_overrides();
+        assert_eq!(lin_ov.tracker, Some(TrackerKind::Linear));
+        assert_eq!(lin_ov.linear_team.as_deref(), Some("ENG"));
+
+        assert!(Cli::try_parse_from(["issuefox", "scan", "--tracker", "jira"]).is_err());
     }
 }

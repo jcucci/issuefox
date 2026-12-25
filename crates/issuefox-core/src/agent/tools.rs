@@ -63,11 +63,11 @@ impl<'a> RepoToolbox<'a> {
             },
             ToolSpec {
                 name: "get_issue".into(),
-                description: "Read the full body and metadata of an existing GitHub issue by issue number.".into(),
+                description: "Read the full body and metadata of an existing tracker issue by issue number.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "number": { "type": "integer", "description": "GitHub issue number" }
+                        "number": { "type": "integer", "description": "Issue number" }
                     },
                     "required": ["number"]
                 }),
