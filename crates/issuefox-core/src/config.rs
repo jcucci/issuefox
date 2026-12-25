@@ -228,8 +228,7 @@ pub struct Config {
     pub ci: CiConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ProviderConfig {
     pub kind: ProviderKind,
     pub model: Option<String>,
@@ -240,10 +239,16 @@ pub struct ProviderConfig {
     pub api_key_env: Option<String>,
     pub max_tool_turns: usize,
     pub supports_tools: bool,
+    /// True when `supports_tools` was explicitly configured by the user (disables catalog auto-fallback).
+    #[serde(skip)]
+    pub supports_tools_explicit: bool,
     pub timeout_secs: u64,
     pub max_context_chars: usize,
     /// Dynamic model catalog URL (defaults to https://models.dev/api.json)
     pub catalog_url: String,
+    /// Optional override directory for the local `models.dev.json` cache (primarily for tests).
+    #[serde(skip)]
+    pub catalog_cache_dir: Option<PathBuf>,
     /// When true (or when model = "latest"), resolve defaults dynamically from the catalog/live server
     pub resolve_latest: bool,
 }
@@ -320,9 +325,11 @@ impl Default for ProviderConfig {
             api_key_env: None,
             max_tool_turns: 6,
             supports_tools: true,
+            supports_tools_explicit: false,
             timeout_secs: 120,
             max_context_chars: 120_000,
             catalog_url: DEFAULT_CATALOG_URL.to_string(),
+            catalog_cache_dir: None,
             resolve_latest: false,
         }
     }
@@ -449,7 +456,62 @@ struct PartialCiConfig {
     max_create: Option<usize>,
 }
 
+impl<'de> Deserialize<'de> for ProviderConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let partial = PartialProviderConfig::deserialize(deserializer)?;
+        let mut cfg = Self::default();
+        cfg.apply_partial(partial);
+        Ok(cfg)
+    }
+}
+
 impl ProviderConfig {
+    fn apply_partial(&mut self, p: PartialProviderConfig) {
+        if let Some(v) = p.kind {
+            self.kind = v;
+        }
+        if let Some(v) = p.model {
+            self.model = Some(v);
+        }
+        if let Some(v) = p.scorer_model {
+            self.scorer_model = Some(v);
+        }
+        if let Some(v) = p.thinking_level {
+            self.thinking_level = Some(v);
+        }
+        if let Some(v) = p.scorer_thinking_level {
+            self.scorer_thinking_level = Some(v);
+        }
+        if let Some(v) = p.base_url {
+            self.base_url = Some(v);
+        }
+        if let Some(v) = p.api_key_env {
+            self.api_key_env = Some(v);
+        }
+        if let Some(v) = p.max_tool_turns {
+            self.max_tool_turns = v;
+        }
+        if let Some(v) = p.supports_tools {
+            self.supports_tools = v;
+            self.supports_tools_explicit = true;
+        }
+        if let Some(v) = p.timeout_secs {
+            self.timeout_secs = v;
+        }
+        if let Some(v) = p.max_context_chars {
+            self.max_context_chars = v;
+        }
+        if let Some(v) = p.catalog_url {
+            self.catalog_url = v;
+        }
+        if let Some(v) = p.resolve_latest {
+            self.resolve_latest = v;
+        }
+    }
+
     pub fn resolved_base_url(&self) -> String {
         self.base_url
             .clone()
@@ -575,45 +637,7 @@ impl Config {
 
     fn apply_partial(&mut self, partial: PartialConfig) {
         if let Some(p) = partial.provider {
-            if let Some(v) = p.kind {
-                self.provider.kind = v;
-            }
-            if let Some(v) = p.model {
-                self.provider.model = Some(v);
-            }
-            if let Some(v) = p.scorer_model {
-                self.provider.scorer_model = Some(v);
-            }
-            if let Some(v) = p.thinking_level {
-                self.provider.thinking_level = Some(v);
-            }
-            if let Some(v) = p.scorer_thinking_level {
-                self.provider.scorer_thinking_level = Some(v);
-            }
-            if let Some(v) = p.base_url {
-                self.provider.base_url = Some(v);
-            }
-            if let Some(v) = p.api_key_env {
-                self.provider.api_key_env = Some(v);
-            }
-            if let Some(v) = p.max_tool_turns {
-                self.provider.max_tool_turns = v;
-            }
-            if let Some(v) = p.supports_tools {
-                self.provider.supports_tools = v;
-            }
-            if let Some(v) = p.timeout_secs {
-                self.provider.timeout_secs = v;
-            }
-            if let Some(v) = p.max_context_chars {
-                self.provider.max_context_chars = v;
-            }
-            if let Some(v) = p.catalog_url {
-                self.provider.catalog_url = v;
-            }
-            if let Some(v) = p.resolve_latest {
-                self.provider.resolve_latest = v;
-            }
+            self.provider.apply_partial(p);
         }
         if let Some(g) = partial.github {
             if let Some(v) = g.repo {
@@ -700,6 +724,7 @@ impl Config {
         }
         if ov.no_tools {
             self.provider.supports_tools = false;
+            self.provider.supports_tools_explicit = true;
         }
         if let Some(timeout) = ov.timeout_secs {
             self.provider.timeout_secs = timeout;
@@ -751,7 +776,7 @@ scorer_model = "gemini-4-hydrogen"     # Fast/calibrated Stage 2 Skeptic model
 # base_url = "http://localhost:11434/v1" # Override for Ollama, LM Studio, llama.cpp, vLLM, etc.
 # api_key_env = "GEMINI_API_KEY"       # Optional for local providers
 max_tool_turns = 6
-supports_tools = true                  # Set false for local models without reliable tool calling
+# supports_tools = true                # Auto-disabled if catalog reports no tool calling; uncomment to force
 timeout_secs = 120
 max_context_chars = 120000
 resolve_latest = false                 # Set true to dynamically pick the newest model from models.dev
@@ -940,5 +965,51 @@ scorer_thinking_level = "none"
             ThinkingLevel::output_token_budget(Some(ThinkingLevel::High), 4096)
                 > ThinkingLevel::output_token_budget(Some(ThinkingLevel::Medium), 4096)
         );
+    }
+
+    #[test]
+    fn tracks_explicit_supports_tools_vs_starter_defaults() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.provider.supports_tools);
+        assert!(!default_cfg.provider.supports_tools_explicit);
+
+        let partial: PartialConfig = toml::from_str(Config::starter_toml()).unwrap();
+        let mut starter_cfg = Config::default();
+        starter_cfg.apply_partial(partial);
+        assert!(starter_cfg.provider.supports_tools);
+        assert!(!starter_cfg.provider.supports_tools_explicit);
+
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join(".issuefox.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[provider]
+kind = "openai"
+supports_tools = true
+"#,
+        )
+        .unwrap();
+
+        let mut forced_cfg = Config::load(dir.path(), Some(&cfg_path)).unwrap();
+        assert!(forced_cfg.provider.supports_tools);
+        assert!(forced_cfg.provider.supports_tools_explicit);
+
+        forced_cfg.apply_overrides(&ScanOverrides {
+            no_tools: true,
+            ..ScanOverrides::default()
+        });
+        assert!(!forced_cfg.provider.supports_tools);
+        assert!(forced_cfg.provider.supports_tools_explicit);
+
+        // Direct serde deserialization of Config / ProviderConfig also tracks explicitness.
+        let direct_default: Config = toml::from_str("[provider]\nkind = \"openai\"\n").unwrap();
+        assert!(direct_default.provider.supports_tools);
+        assert!(!direct_default.provider.supports_tools_explicit);
+
+        let direct_explicit: Config =
+            toml::from_str("[provider]\nkind = \"openai\"\nsupports_tools = true\n").unwrap();
+        assert!(direct_explicit.provider.supports_tools);
+        assert!(direct_explicit.provider.supports_tools_explicit);
     }
 }

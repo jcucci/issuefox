@@ -299,8 +299,29 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
         },
         |event| {
             if !show_tty_progress {
-                if let ProgressEvent::IssuesFetchWarning { message } = event {
-                    eprintln!("warn: could not fetch GitHub issues ({message})");
+                match event {
+                    ProgressEvent::ToolsAutoDisabled { model, reason } => {
+                        eprintln!(
+                            "notice: model {model} does not support tool calling ({reason}); falling back to single-shot mode"
+                        );
+                    }
+                    ProgressEvent::ContextBudgetClamped {
+                        model,
+                        context_window,
+                        configured_chars,
+                        clamped_chars,
+                    } => {
+                        eprintln!(
+                            "warn: clamping max_context_chars from {} to {} for {model} (context window: {} tokens)",
+                            format_token_count(configured_chars as u64),
+                            format_token_count(clamped_chars as u64),
+                            format_token_count(context_window)
+                        );
+                    }
+                    ProgressEvent::IssuesFetchWarning { message } => {
+                        eprintln!("warn: could not fetch GitHub issues ({message})");
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -335,6 +356,28 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                         scout_thinking.dimmed(),
                         scorer_model.dimmed(),
                         scorer_thinking.dimmed()
+                    );
+                }
+                ProgressEvent::ToolsAutoDisabled { model, reason } => {
+                    eprintln!(
+                        "{} Model {} does not support tool calling ({reason}); falling back to single-shot mode.",
+                        "notice:".cyan().bold(),
+                        model
+                    );
+                }
+                ProgressEvent::ContextBudgetClamped {
+                    model,
+                    context_window,
+                    configured_chars,
+                    clamped_chars,
+                } => {
+                    eprintln!(
+                        "{} Clamping max_context_chars from {} to {} for {} (context window: {} tokens).",
+                        "warn:".yellow().bold(),
+                        format_token_count(configured_chars as u64),
+                        format_token_count(clamped_chars as u64),
+                        model,
+                        format_token_count(context_window)
                     );
                 }
                 ProgressEvent::IssuesFetched { count } => {

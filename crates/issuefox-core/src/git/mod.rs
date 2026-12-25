@@ -37,6 +37,63 @@ pub struct CodeScope {
     pub context_files: Vec<FileSnapshot>,
 }
 
+const TRUNCATION_SUFFIX: &str = "\n... [truncated]";
+
+impl CodeScope {
+    /// Trims an already-collected scope so its context docs, diff, and file snapshots
+    /// fit within `max_context_chars`, matching `collect_scope`'s 20% docs / 80% code split.
+    pub fn clamp_to_budget(&mut self, max_context_chars: usize) {
+        let docs_budget = (max_context_chars / 5).min(24_000);
+        let code_budget = max_context_chars.saturating_sub(docs_budget);
+
+        clamp_snapshots(&mut self.context_files, docs_budget, 8_000, 500);
+
+        let mut remaining_code = code_budget;
+        if !self.diff_text.is_empty() {
+            if self.diff_text.len() > remaining_code {
+                self.diff_text = retruncate_str(&self.diff_text, remaining_code);
+            }
+            remaining_code = remaining_code.saturating_sub(self.diff_text.len());
+        }
+        clamp_snapshots(&mut self.file_snapshots, remaining_code, 12_000, 400);
+    }
+}
+
+fn clamp_snapshots(
+    snapshots: &mut Vec<FileSnapshot>,
+    budget: usize,
+    per_file_cap: usize,
+    min_remaining: usize,
+) {
+    let mut remaining = budget;
+    let mut kept = Vec::with_capacity(snapshots.len());
+    for mut snap in std::mem::take(snapshots) {
+        if remaining < min_remaining {
+            break;
+        }
+        let limit = remaining.min(per_file_cap);
+        if snap.content.len() > limit {
+            snap.content = retruncate_str(&snap.content, limit);
+            snap.truncated = true;
+        }
+        remaining = remaining.saturating_sub(snap.content.len());
+        kept.push(snap);
+    }
+    *snapshots = kept;
+}
+
+fn retruncate_str(s: &str, max_bytes: usize) -> String {
+    if let Some(base) = s.strip_suffix(TRUNCATION_SUFFIX) {
+        let mut end = max_bytes.min(base.len());
+        while end > 0 && !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{TRUNCATION_SUFFIX}", &base[..end])
+    } else {
+        truncate_str(s, max_bytes)
+    }
+}
+
 pub fn repo_root(cwd: &Path) -> Result<PathBuf> {
     let out = run_git(cwd, &["rev-parse", "--show-toplevel"])?;
     Ok(PathBuf::from(out.trim()))
@@ -496,7 +553,7 @@ pub fn truncate_str(s: &str, max_bytes: usize) -> String {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n... [truncated]", &s[..end])
+    format!("{}{TRUNCATION_SUFFIX}", &s[..end])
 }
 
 fn build_globset(patterns: &[String]) -> Result<GlobSet> {
@@ -613,5 +670,43 @@ mod tests {
         assert!(scope.diff_text.contains("pub fn div"));
         assert_eq!(scope.context_files.len(), 1);
         assert_eq!(scope.context_files[0].path, "README.md");
+    }
+
+    #[test]
+    fn clamps_code_scope_to_smaller_budget() {
+        let mut scope = CodeScope {
+            label: "test".into(),
+            head_sha: "abc1234".into(),
+            commit_log: vec![],
+            changed_files: vec!["big.rs".into()],
+            diff_text: "a".repeat(20_000),
+            file_snapshots: vec![FileSnapshot {
+                path: "big.rs".into(),
+                content: "b".repeat(10_000),
+                truncated: false,
+            }],
+            context_files: vec![FileSnapshot {
+                path: "README.md".into(),
+                content: "c".repeat(5_000),
+                truncated: false,
+            }],
+        };
+
+        scope.clamp_to_budget(5_000);
+
+        // 20% docs budget (1,000), 80% code budget (4,000)
+        assert_eq!(scope.context_files.len(), 1);
+        assert!(scope.context_files[0].truncated);
+        assert!(scope.context_files[0].content.len() <= 1_000 + 32);
+        assert!(scope.diff_text.contains("[truncated]"));
+        assert!(scope.diff_text.len() <= 4_000 + 32);
+        // Diff consumed the full code budget, leaving no room for trailing snapshots
+        assert!(scope.file_snapshots.is_empty());
+
+        // Re-clamping an already-truncated diff near its length preserves a single clean marker.
+        let prev_len = scope.diff_text.len();
+        scope.clamp_to_budget(prev_len); // 80% code budget lands inside or below the old suffix
+        assert_eq!(scope.diff_text.matches("[truncated]").count(), 1);
+        assert!(scope.diff_text.ends_with(TRUNCATION_SUFFIX));
     }
 }

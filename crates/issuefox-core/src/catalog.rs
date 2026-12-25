@@ -346,14 +346,7 @@ pub async fn list_models_from_catalog(
         };
     };
 
-    let default_cache = if catalog_url == DEFAULT_CATALOG_URL {
-        user_cache_dir()
-    } else {
-        None
-    };
-    let cache_file = cache_dir
-        .map(|d| d.join("models.dev.json"))
-        .or_else(|| default_cache.map(|d| d.join("models.dev.json")));
+    let cache_file = resolve_cache_file(catalog_url, cache_dir);
 
     // 1. Try fresh cache unless force_refresh
     if !force_refresh
@@ -508,7 +501,13 @@ pub async fn resolve_runtime_models(cfg: &ProviderConfig) -> (String, String) {
         return (cfg.resolved_model(), cfg.resolved_scorer_model());
     }
 
-    let listing = list_models_from_catalog(cfg.kind, &cfg.catalog_url, None, false).await;
+    let listing = list_models_from_catalog(
+        cfg.kind,
+        &cfg.catalog_url,
+        cfg.catalog_cache_dir.as_deref(),
+        false,
+    )
+    .await;
     let scout =
         pick_best_dynamic_model(cfg.kind, &listing.models).unwrap_or_else(|| cfg.resolved_model());
 
@@ -542,7 +541,13 @@ pub async fn resolve_runtime_models_with_catalog(
         );
     }
 
-    let listing = list_models_from_catalog(cfg.kind, &cfg.catalog_url, None, false).await;
+    let listing = list_models_from_catalog(
+        cfg.kind,
+        &cfg.catalog_url,
+        cfg.catalog_cache_dir.as_deref(),
+        false,
+    )
+    .await;
 
     if !cfg.wants_dynamic_latest() {
         return (
@@ -566,12 +571,57 @@ pub async fn resolve_runtime_models_with_catalog(
     (scout, scorer, listing.models)
 }
 
-pub fn find_model_pricing(models: &[ModelInfo], model_id: &str) -> Option<ModelPricing> {
+pub struct CachedCatalog {
+    pub models: Vec<ModelInfo>,
+    pub fresh: bool,
+}
+
+pub fn find_model_info<'a>(models: &'a [ModelInfo], model_id: &str) -> Option<&'a ModelInfo> {
     models
         .iter()
         .find(|m| m.id == model_id)
         .or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(model_id)))
-        .and_then(|m| m.pricing)
+}
+
+/// Loads parsed `models.dev.json` entries from the local disk cache (fresh or stale) without
+/// performing any network I/O. Returns `None` if this provider does not use `models.dev` or no
+/// valid non-empty cache file exists.
+pub fn load_cached_catalog(
+    kind: ProviderKind,
+    catalog_url: &str,
+    cache_dir: Option<&Path>,
+) -> Option<CachedCatalog> {
+    let provider_key = kind.models_dev_provider_id()?;
+    let cache_file = resolve_cache_file(catalog_url, cache_dir)?;
+    let fresh = is_cache_fresh(&cache_file, Duration::from_secs(CACHE_TTL_SECS));
+    let raw = std::fs::read_to_string(&cache_file).ok()?;
+    let models = parse_models_dev_json(&raw, kind, provider_key).ok()?;
+    if models.is_empty() {
+        return None;
+    }
+    Some(CachedCatalog { models, fresh })
+}
+
+/// Offline-safe lookup of model metadata from the local `models.dev.json` cache (fresh or stale)
+/// with fallback to curated baseline entries. Never performs network I/O.
+pub fn lookup_cached_model_info(
+    kind: ProviderKind,
+    catalog_url: &str,
+    cache_dir: Option<&Path>,
+    model_id: &str,
+) -> Option<ModelInfo> {
+    if let Some(cached) = load_cached_catalog(kind, catalog_url, cache_dir)
+        && let Some(found) = find_model_info(&cached.models, model_id)
+    {
+        return Some(found.clone());
+    }
+
+    let curated = curated_models(kind);
+    find_model_info(&curated, model_id).cloned()
+}
+
+pub fn find_model_pricing(models: &[ModelInfo], model_id: &str) -> Option<ModelPricing> {
+    find_model_info(models, model_id).and_then(|m| m.pricing)
 }
 
 /// Estimates total USD cost across Scout and Skeptic stages using per-model catalog pricing.
@@ -833,6 +883,17 @@ fn parse_gemini_models_list(body: &Value, kind: ProviderKind) -> Vec<ModelInfo> 
     out
 }
 
+fn resolve_cache_file(catalog_url: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
+    let default_cache = if catalog_url == DEFAULT_CATALOG_URL {
+        user_cache_dir()
+    } else {
+        None
+    };
+    cache_dir
+        .map(|d| d.join("models.dev.json"))
+        .or_else(|| default_cache.map(|d| d.join("models.dev.json")))
+}
+
 fn is_cache_fresh(path: &Path, ttl: Duration) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -1050,5 +1111,65 @@ mod tests {
         assert_eq!(live.source, CatalogSource::ProviderLive);
         assert_eq!(live.models.len(), 2);
         assert_eq!(live.models[0].id, "gemma4:26b");
+    }
+
+    #[test]
+    fn lookup_cached_model_info_is_offline_safe_and_falls_back_to_curated() {
+        let cache_dir = tempdir().unwrap();
+        let cache_file = cache_dir.path().join("models.dev.json");
+        std::fs::write(
+            &cache_file,
+            json!({
+                "openai": {
+                    "id": "openai",
+                    "name": "OpenAI",
+                    "models": {
+                        "o1-mini": {
+                            "id": "o1-mini",
+                            "name": "o1-mini",
+                            "tool_call": false,
+                            "limit": { "context": 8192, "output": 4096 }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Uses local cache immediately without touching the unreachable URL
+        let found = lookup_cached_model_info(
+            ProviderKind::Openai,
+            "http://127.0.0.1:1/unreachable.json",
+            Some(cache_dir.path()),
+            "O1-MINI",
+        )
+        .expect("should find model in cache");
+        assert_eq!(found.id, "o1-mini");
+        assert_eq!(found.tool_call, Some(false));
+        assert_eq!(found.context_window, Some(8_192));
+
+        // Falls back to curated baseline when model is not present in cached models.dev.json
+        let curated = lookup_cached_model_info(
+            ProviderKind::Openai,
+            "http://127.0.0.1:1/unreachable.json",
+            Some(cache_dir.path()),
+            "gpt-6.2-sol",
+        )
+        .expect("should fall back to curated model");
+        assert_eq!(curated.id, "gpt-6.2-sol");
+        assert_eq!(curated.tool_call, Some(true));
+
+        // Returns None cleanly when offline, cache is absent, and model is unknown
+        let empty_dir = tempdir().unwrap();
+        assert!(
+            lookup_cached_model_info(
+                ProviderKind::Openai,
+                "http://127.0.0.1:1/unreachable.json",
+                Some(empty_dir.path()),
+                "nonexistent-model",
+            )
+            .is_none()
+        );
     }
 }
