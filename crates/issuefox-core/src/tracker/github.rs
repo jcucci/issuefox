@@ -8,13 +8,13 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use crate::scoring::extract_fingerprint_marker;
+use crate::scoring::{extract_fingerprint_marker, has_fingerprint_marker};
 use crate::tracker::{
-    CreatedIssue, ExistingIssue, FetchIssuesOptions, IssueTracker, NewIssueRequest,
+    CreatedIssue, ExistingIssue, FetchIssuesOptions, IssueComment, IssueTracker, NewIssueRequest,
     PR_COMMENT_MARKER, PrComment,
 };
 
-const MAX_PR_COMMENT_PAGES: usize = 20;
+const MAX_COMMENT_PAGES: usize = 20;
 
 pub struct GitHubTracker {
     client: Client,
@@ -58,6 +58,8 @@ struct GhCreatedIssueResponse {
 struct GhIssueComment {
     id: u64,
     body: Option<String>,
+    #[serde(default)]
+    html_url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -197,32 +199,39 @@ impl GitHubTracker {
         Ok(collected)
     }
 
+    async fn list_issue_comments_page(
+        &self,
+        issue_number: u64,
+        page: usize,
+    ) -> Result<Vec<GhIssueComment>> {
+        let url = format!(
+            "{}/repos/{}/issues/{}/comments?per_page=100&page={}",
+            self.api_base_url, self.repo_slug, issue_number, page
+        );
+
+        let resp = self.send_with_retry(|| self.client.get(&url)).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "GitHub API returned {} when listing comments for {}#{}: {}",
+                status,
+                self.repo_slug,
+                issue_number,
+                text
+            );
+        }
+
+        resp.json()
+            .await
+            .context("Failed to parse GitHub issue comments JSON")
+    }
+
     async fn find_sticky_pr_comment_ids(&self, pr_number: u64) -> Result<Vec<u64>> {
         let mut matches = Vec::new();
 
-        for page in 1..=MAX_PR_COMMENT_PAGES {
-            let url = format!(
-                "{}/repos/{}/issues/{}/comments?per_page=100&page={}",
-                self.api_base_url, self.repo_slug, pr_number, page
-            );
-
-            let resp = self.send_with_retry(|| self.client.get(&url)).await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                anyhow::bail!(
-                    "GitHub API returned {} when listing comments for {}#{}: {}",
-                    status,
-                    self.repo_slug,
-                    pr_number,
-                    text
-                );
-            }
-
-            let items: Vec<GhIssueComment> = resp
-                .json()
-                .await
-                .context("Failed to parse GitHub PR comments JSON")?;
+        for page in 1..=MAX_COMMENT_PAGES {
+            let items = self.list_issue_comments_page(pr_number, page).await?;
             let page_len = items.len();
 
             for item in items {
@@ -241,6 +250,33 @@ impl GitHubTracker {
         }
 
         Ok(matches)
+    }
+
+    async fn find_comment_by_fingerprint(
+        &self,
+        issue_number: u64,
+        fingerprint: &str,
+    ) -> Result<Option<GhIssueComment>> {
+        for page in 1..=MAX_COMMENT_PAGES {
+            let items = self.list_issue_comments_page(issue_number, page).await?;
+            let page_len = items.len();
+
+            for item in items {
+                if item
+                    .body
+                    .as_deref()
+                    .is_some_and(|b| has_fingerprint_marker(b, fingerprint))
+                {
+                    return Ok(Some(item));
+                }
+            }
+
+            if page_len < 100 {
+                break;
+            }
+        }
+
+        Ok(None)
     }
 
     async fn send_with_retry<F>(&self, build_req: F) -> Result<reqwest::Response>
@@ -322,6 +358,55 @@ impl IssueTracker for GitHubTracker {
             number: created.number,
             html_url: created.html_url,
             title: created.title,
+        })
+    }
+
+    async fn comment_on_issue(&self, number: u64, body: &str) -> Result<IssueComment> {
+        if number == 0 {
+            anyhow::bail!("Issue number must be >= 1");
+        }
+
+        if let Some(fp) = extract_fingerprint_marker(body)
+            && let Some(existing) = self.find_comment_by_fingerprint(number, &fp).await?
+        {
+            return Ok(IssueComment {
+                id: existing.id,
+                issue_number: number,
+                html_url: existing.html_url,
+                deduplicated: true,
+            });
+        }
+
+        let url = format!(
+            "{}/repos/{}/issues/{}/comments",
+            self.api_base_url, self.repo_slug, number
+        );
+        let payload = GhCommentPayload { body };
+        let resp = self
+            .send_with_retry(|| self.client.post(&url).json(&payload))
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "GitHub API returned {} when commenting on {}#{}: {}",
+                status,
+                self.repo_slug,
+                number,
+                text
+            );
+        }
+
+        let comment: GhCommentResponse = resp
+            .json()
+            .await
+            .context("Failed to parse GitHub issue comment JSON")?;
+
+        Ok(IssueComment {
+            id: comment.id,
+            issue_number: number,
+            html_url: comment.html_url,
+            deduplicated: false,
         })
     }
 
@@ -689,5 +774,252 @@ mod tests {
             .unwrap();
         assert_eq!(comment.id, 99);
         assert!(!comment.updated);
+    }
+
+    #[tokio::test]
+    async fn comments_on_issue_and_deduplicates_matching_fingerprint() {
+        use crate::scoring::format_fingerprint_marker;
+
+        let server = MockServer::start().await;
+        let fp1 = "aaaa1111bbbb2222";
+        let fp2 = "cccc3333dddd4444";
+        let marker1 = format_fingerprint_marker(fp1);
+        let marker2 = format_fingerprint_marker(fp2);
+
+        // Call 1 (fp1): only an unrelated human comment exists -> POST creates #301.
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues/42/comments"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 100,
+                    "body": "Anyone reproduced this yet?",
+                    "html_url": "https://github.com/octo/demo/issues/42#issuecomment-100"
+                }
+            ])))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/octo/demo/issues/42/comments"))
+            .and(body_string_contains(&marker1))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 301,
+                "html_url": "https://github.com/octo/demo/issues/42#issuecomment-301"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Calls 2 & 3: comment #301 with fp1 now exists on issue #42.
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues/42/comments"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 100,
+                    "body": "Anyone reproduced this yet?",
+                    "html_url": "https://github.com/octo/demo/issues/42#issuecomment-100"
+                },
+                {
+                    "id": 301,
+                    "body": format!("### Follow-up\nDetails\n\n{marker1}\n"),
+                    "html_url": "https://github.com/octo/demo/issues/42#issuecomment-301"
+                }
+            ])))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        // Call 3 (fp2): distinct fingerprint on the same issue should still POST -> #302.
+        Mock::given(method("POST"))
+            .and(path("/repos/octo/demo/issues/42/comments"))
+            .and(body_string_contains(&marker2))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 302,
+                "html_url": "https://github.com/octo/demo/issues/42#issuecomment-302"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+
+        let created = tracker
+            .comment_on_issue(42, &format!("### Follow-up\nDetails\n\n{marker1}\n"))
+            .await
+            .unwrap();
+        assert_eq!(created.id, 301);
+        assert_eq!(created.issue_number, 42);
+        assert!(!created.deduplicated);
+        assert_eq!(
+            created.html_url,
+            "https://github.com/octo/demo/issues/42#issuecomment-301"
+        );
+
+        let deduped = tracker
+            .comment_on_issue(42, &format!("### Follow-up\nRerun\n\n{marker1}\n"))
+            .await
+            .unwrap();
+        assert_eq!(deduped.id, 301);
+        assert_eq!(deduped.issue_number, 42);
+        assert!(deduped.deduplicated);
+        assert_eq!(
+            deduped.html_url,
+            "https://github.com/octo/demo/issues/42#issuecomment-301"
+        );
+
+        let distinct = tracker
+            .comment_on_issue(42, &format!("### Second finding\nMore\n\n{marker2}\n"))
+            .await
+            .unwrap();
+        assert_eq!(distinct.id, 302);
+        assert_eq!(distinct.issue_number, 42);
+        assert!(!distinct.deduplicated);
+    }
+
+    #[tokio::test]
+    async fn comment_on_issue_deduplicates_across_paginated_comments() {
+        use crate::scoring::format_fingerprint_marker;
+
+        let server = MockServer::start().await;
+        let marker = format_fingerprint_marker("faceb00c12345678");
+
+        let page1: Vec<serde_json::Value> = (1..=100)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i,
+                    "body": format!("Comment {i}"),
+                    "html_url": format!("https://github.com/octo/demo/issues/15#issuecomment-{i}")
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues/15/comments"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page1))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues/15/comments"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 405,
+                    "body": format!("Previous update\n{marker}"),
+                    "html_url": "https://github.com/octo/demo/issues/15#issuecomment-405"
+                }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let res = tracker
+            .comment_on_issue(15, &format!("New update\n{marker}"))
+            .await
+            .unwrap();
+        assert_eq!(res.id, 405);
+        assert_eq!(res.issue_number, 15);
+        assert!(res.deduplicated);
+        assert_eq!(
+            res.html_url,
+            "https://github.com/octo/demo/issues/15#issuecomment-405"
+        );
+    }
+
+    #[tokio::test]
+    async fn comment_on_issue_without_fingerprint_posts_directly_and_rejects_zero() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/octo/demo/issues/8/comments"))
+            .and(body_string_contains("Plain follow-up note"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 501,
+                "html_url": "https://github.com/octo/demo/issues/8#issuecomment-501"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let err = tracker.comment_on_issue(0, "Plain follow-up note").await;
+        assert!(err.is_err());
+
+        let created = tracker
+            .comment_on_issue(8, "Plain follow-up note")
+            .await
+            .unwrap();
+        assert_eq!(created.id, 501);
+        assert_eq!(created.issue_number, 8);
+        assert!(!created.deduplicated);
+    }
+
+    #[tokio::test]
+    async fn comment_on_issue_propagates_api_errors() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/octo/demo/issues/999/comments"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let err = tracker
+            .comment_on_issue(999, "No marker here")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"));
+        assert!(err.to_string().contains("octo/demo#999"));
+    }
+
+    #[tokio::test]
+    async fn comment_on_issue_ignores_inline_quoted_fingerprint_markers() {
+        use crate::scoring::format_fingerprint_marker;
+
+        let server = MockServer::start().await;
+        let marker = format_fingerprint_marker("deadbeef12345678");
+
+        // An existing human comment quotes the marker inline — must NOT suppress posting.
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues/55/comments"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 10,
+                    "body": format!("Look at `{marker}` in the parser tests"),
+                    "html_url": "https://github.com/octo/demo/issues/55#issuecomment-10"
+                }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/octo/demo/issues/55/comments"))
+            .and(body_string_contains(&marker))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 601,
+                "html_url": "https://github.com/octo/demo/issues/55#issuecomment-601"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let body = format!(
+            "### Follow-up\nMentions `{}` inline.\n\n{marker}\n",
+            format_fingerprint_marker("quoted0000000000")
+        );
+        let created = tracker.comment_on_issue(55, &body).await.unwrap();
+        assert_eq!(created.id, 601);
+        assert!(!created.deduplicated);
     }
 }

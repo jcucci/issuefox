@@ -507,6 +507,7 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
         &TriageParams {
             repo_root: &root,
             suggestions: &pipeline_out.suggestions,
+            existing_issues: &pipeline_out.existing_issues,
             base_labels: &cfg.github.labels,
             head_sha: &pipeline_out.scope.head_sha,
             scope_label: &pipeline_out.scope.label,
@@ -518,9 +519,10 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
     .await?;
 
     println!(
-        "\n{} Triage complete: {} created, {} skipped, {} dismissed.",
+        "\n{} Triage complete: {} created, {} commented, {} skipped, {} dismissed.",
         "✓".bright_green().bold(),
         outcome.created.len(),
+        outcome.commented.len(),
         outcome.skipped,
         outcome.dismissed
     );

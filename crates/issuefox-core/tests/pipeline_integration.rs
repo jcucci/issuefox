@@ -12,9 +12,11 @@ use issuefox_core::config::{Config, ProviderConfig, ProviderKind, ThinkingLevel}
 use issuefox_core::git::ScopeSelection;
 use issuefox_core::llm::TokenUsage;
 use issuefox_core::pipeline::{ProgressEvent, ScanPipelineOptions, run_scan_pipeline};
-use issuefox_core::scoring::{Quadrant, ScoredSuggestion};
-use issuefox_core::tracker::PR_COMMENT_MARKER;
+use issuefox_core::scoring::{
+    Quadrant, ScoredSuggestion, format_fingerprint_marker, render_issue_comment_body,
+};
 use issuefox_core::tracker::github::GitHubTracker;
+use issuefox_core::tracker::{IssueTracker, PR_COMMENT_MARKER};
 
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = Command::new("git")
@@ -985,4 +987,87 @@ async fn pipeline_auto_disables_tools_and_clamps_context_from_cached_catalog_off
             .is_some_and(|arr| !arr.is_empty()),
         "expected tools to remain enabled when explicitly forced"
     );
+}
+
+#[tokio::test]
+async fn comment_on_related_issue_creates_once_and_deduplicates_on_rerun() {
+    let gh_server = MockServer::start().await;
+
+    let suggestion = ScoredSuggestion {
+        title: "Tighten retry timeout bounds for slow proxies".into(),
+        category: "bug".into(),
+        summary: "Retries can exceed the caller deadline under slow upstream responses.".into(),
+        why_it_matters: "Directly extends the root cause tracked in #123.".into(),
+        evidence: vec![
+            "crates/issuefox-core/src/tracker/github.rs:260-290 (send_with_retry)".into(),
+        ],
+        acceptance_criteria: vec!["Cap total retry wait to request timeout".into()],
+        related_issue: Some(123),
+        human_value: 8,
+        ai_readiness: 8,
+        quadrant: Quadrant::PrimeBotSnack,
+        witty_rationale: "Retries shouldn't outlive the CI job.".into(),
+        critique_notes: "Strong follow-up for #123.".into(),
+        fingerprint: "9988776655443322".into(),
+    };
+
+    let body = render_issue_comment_body(&suggestion, "abc1234", "range main..HEAD");
+    let expected_marker = format_fingerprint_marker(&suggestion.fingerprint);
+    assert!(body.contains(&expected_marker));
+
+    // Pass 1: issue #123 has no matching fingerprint comment -> POST creates comment #7001.
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/sample/issues/123/comments"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&gh_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/octo/sample/issues/123/comments"))
+        .and(body_string_contains("Tighten retry timeout bounds"))
+        .and(body_string_contains(&expected_marker))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 7001,
+            "html_url": "https://github.com/octo/sample/issues/123#issuecomment-7001"
+        })))
+        .expect(1)
+        .mount(&gh_server)
+        .await;
+
+    // Pass 2 (rerun): issue #123 already contains comment #7001 with the same fingerprint -> skip POST.
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/sample/issues/123/comments"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 7001,
+                "body": body,
+                "html_url": "https://github.com/octo/sample/issues/123#issuecomment-7001"
+            }
+        ])))
+        .expect(1)
+        .mount(&gh_server)
+        .await;
+
+    let tracker =
+        GitHubTracker::new(gh_server.uri(), "octo/sample", Some("ghp_test".into())).unwrap();
+
+    let first = tracker
+        .comment_on_issue(suggestion.related_issue.unwrap(), &body)
+        .await
+        .unwrap();
+    assert_eq!(first.id, 7001);
+    assert_eq!(first.issue_number, 123);
+    assert!(!first.deduplicated);
+
+    let second = tracker
+        .comment_on_issue(suggestion.related_issue.unwrap(), &body)
+        .await
+        .unwrap();
+    assert_eq!(second.id, 7001);
+    assert_eq!(second.issue_number, 123);
+    assert!(second.deduplicated);
 }
