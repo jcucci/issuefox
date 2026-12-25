@@ -349,8 +349,8 @@ where
     {
         match tracker
             .fetch_issues(&FetchIssuesOptions {
-                include_closed_days: cfg.github.include_closed_days,
-                max_open_issues: cfg.github.max_open_issues,
+                include_closed_days: cfg.tracker.include_closed_days,
+                max_open_issues: cfg.tracker.max_open_issues,
             })
             .await
         {

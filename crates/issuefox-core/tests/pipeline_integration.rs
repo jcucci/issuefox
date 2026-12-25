@@ -16,7 +16,9 @@ use issuefox_core::scoring::{
     Quadrant, ScoredSuggestion, format_fingerprint_marker, render_issue_comment_body,
 };
 use issuefox_core::tracker::github::GitHubTracker;
-use issuefox_core::tracker::{IssueTracker, PR_COMMENT_MARKER};
+use issuefox_core::tracker::gitlab::GitLabTracker;
+use issuefox_core::tracker::linear::LinearTracker;
+use issuefox_core::tracker::{IssueTracker, PR_COMMENT_MARKER, build_tracker};
 
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = Command::new("git")
@@ -1070,4 +1072,314 @@ async fn comment_on_related_issue_creates_once_and_deduplicates_on_rerun() {
     assert_eq!(second.id, 7001);
     assert_eq!(second.issue_number, 123);
     assert!(second.deduplicated);
+}
+
+#[tokio::test]
+async fn end_to_end_pipeline_works_with_gitlab_and_linear_trackers() {
+    let dir = tempdir().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.email", "dev@example.com"]);
+    git(dir.path(), &["config", "user.name", "Dev"]);
+
+    std::fs::write(dir.path().join("worker.rs"), "pub fn start() {}\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "init"]);
+
+    std::fs::write(
+        dir.path().join("worker.rs"),
+        "pub fn start() {}\npub fn parse_limit(s: &str) -> usize { s.parse().unwrap() }\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "add parse_limit"]);
+
+    let llm_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("IssueFox Scout"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "candidates": [{
+                            "id": "c1",
+                            "title": "Handle invalid limit in parse_limit",
+                            "category": "bugs",
+                            "summary": "parse_limit unwraps user input.",
+                            "why_it_matters": "Crashes worker on invalid config.",
+                            "evidence": ["worker.rs:2 (parse_limit)"],
+                            "acceptance_criteria": ["Return Result<usize, ParseIntError>"],
+                            "related_issue": null
+                        }]
+                    })).unwrap()
+                }
+            }]
+        })))
+        .mount(&llm_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("IssueFox Skeptic"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "ratings": [{
+                            "candidate_id": "c1",
+                            "keep": true,
+                            "human_value": 9,
+                            "ai_readiness": 9,
+                            "duplicate_of": null,
+                            "witty_rationale": "Unwrap waits for the worst possible input.",
+                            "critique_notes": "Concrete crash."
+                        }]
+                    })).unwrap()
+                }
+            }]
+        })))
+        .mount(&llm_server)
+        .await;
+
+    // 1. GitLab end-to-end: fetch open/closed issues + create issue in CI mode.
+    let gl_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fworker/issues"))
+        .and(query_param("state", "opened"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&gl_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/acme%2Fworker/issues"))
+        .and(query_param("state", "closed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&gl_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/acme%2Fworker/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "iid": 31,
+            "web_url": "https://gitlab.com/acme/worker/-/issues/31",
+            "title": "Handle invalid limit in parse_limit"
+        })))
+        .expect(1)
+        .mount(&gl_server)
+        .await;
+
+    let config = Config {
+        provider: ProviderConfig {
+            kind: ProviderKind::Ollama,
+            model: Some("qwen2.5-coder:14b".into()),
+            base_url: Some(format!("{}/v1", llm_server.uri())),
+            supports_tools: false,
+            timeout_secs: 30,
+            ..ProviderConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let gl_tracker = GitLabTracker::new(
+        format!("{}/api/v4", gl_server.uri()),
+        "acme/worker",
+        Some("glpat-test".into()),
+    )
+    .unwrap();
+
+    let gl_out = run_scan_pipeline(
+        &ScanPipelineOptions {
+            repo_root: dir.path(),
+            config: &config,
+            scope: ScopeSelection::Range("HEAD~1..HEAD".into()),
+            fetch_existing_issues: true,
+            tracker: Some(&gl_tracker),
+        },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(gl_out.suggestions.len(), 1);
+
+    let (gl_created, _, _) = run_ci_creation(&CiCreationParams {
+        suggestions: &gl_out.suggestions,
+        existing_issues: &gl_out.existing_issues,
+        ci: &config.ci,
+        base_labels: &config.tracker.labels,
+        head_sha: &gl_out.scope.head_sha,
+        scope_label: &gl_out.scope.label,
+        dry_run: false,
+        tracker: Some(&gl_tracker),
+    })
+    .await
+    .unwrap();
+    assert_eq!(gl_created.len(), 1);
+    assert_eq!(gl_created[0].number, 31);
+
+    // 2. Linear end-to-end: team resolution + open/closed fetch + issue creation.
+    let lin_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("ResolveTeam"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "teams": { "nodes": [{ "id": "11111111-2222-3333-4444-555555555555", "key": "ENG", "name": "Engineering" }] } }
+        })))
+        .expect(1)
+        .mount(&lin_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("OpenTeamIssues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "issues": { "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } } }
+        })))
+        .expect(1)
+        .mount(&lin_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("ClosedTeamIssues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "issues": {
+                    "nodes": [{
+                        "number": 7,
+                        "title": "Prior canceled idea",
+                        "description": "Not doing this",
+                        "url": "https://linear.app/acme/issue/ENG-7",
+                        "updatedAt": "2026-12-20T00:00:00Z",
+                        "state": { "name": "Canceled", "type": "canceled" },
+                        "labels": { "nodes": [] }
+                    }],
+                    "pageInfo": { "hasNextPage": false, "endCursor": null }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&lin_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("TeamLabels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "issueLabels": { "nodes": [{ "id": "lbl-fox", "name": "issuefox" }] } }
+        })))
+        .expect(1)
+        .mount(&lin_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("CreateIssue"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "issueCreate": {
+                    "success": true,
+                    "issue": {
+                        "number": 88,
+                        "title": "Handle invalid limit in parse_limit",
+                        "url": "https://linear.app/acme/issue/ENG-88"
+                    }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&lin_server)
+        .await;
+
+    let lin_tracker = LinearTracker::new(
+        format!("{}/graphql", lin_server.uri()),
+        "ENG",
+        Some("lin_api_test".into()),
+    )
+    .unwrap();
+
+    let lin_out = run_scan_pipeline(
+        &ScanPipelineOptions {
+            repo_root: dir.path(),
+            config: &config,
+            scope: ScopeSelection::Range("HEAD~1..HEAD".into()),
+            fetch_existing_issues: true,
+            tracker: Some(&lin_tracker),
+        },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(lin_out.existing_issues.len(), 1);
+    assert_eq!(
+        lin_out.existing_issues[0].state_reason.as_deref(),
+        Some("not_planned")
+    );
+    assert_eq!(lin_out.suggestions.len(), 1);
+
+    let (lin_created, _, _) = run_ci_creation(&CiCreationParams {
+        suggestions: &lin_out.suggestions,
+        existing_issues: &lin_out.existing_issues,
+        ci: &config.ci,
+        base_labels: &config.tracker.labels,
+        head_sha: &lin_out.scope.head_sha,
+        scope_label: &lin_out.scope.label,
+        dry_run: false,
+        tracker: Some(&lin_tracker),
+    })
+    .await
+    .unwrap();
+    assert_eq!(lin_created.len(), 1);
+    assert_eq!(lin_created[0].number, 88);
+
+    // 3. Verify build_tracker factory handles GitHub, GitLab (auto-detect without stale repo
+    // bleed-through), and Linear (requires team and API key).
+    let no_remote_dir = tempdir().unwrap();
+    git(no_remote_dir.path(), &["init", "-b", "main"]);
+    let gl_stale_repo: Config =
+        toml::from_str("[tracker]\nkind = \"gitlab\"\nrepo = \"stale/github-repo\"\n").unwrap();
+    assert!(
+        build_tracker(&gl_stale_repo.tracker, no_remote_dir.path())
+            .unwrap()
+            .is_none(),
+        "GitLab tracker must not fall back to GitHub repo slug"
+    );
+
+    git(
+        dir.path(),
+        &["remote", "add", "origin", "git@gitlab.com:acme/worker.git"],
+    );
+    assert!(
+        build_tracker(&gl_stale_repo.tracker, dir.path())
+            .unwrap()
+            .is_some()
+    );
+
+    let lin_missing_team: Config = toml::from_str("[tracker]\nkind = \"linear\"\n").unwrap();
+    assert!(
+        build_tracker(&lin_missing_team.tracker, dir.path())
+            .unwrap()
+            .is_none()
+    );
+
+    // Linear requires an API key and surfaces the configured env var name when missing.
+    if std::env::var("LINEAR_API_KEY").is_err() && std::env::var("LINEAR_TOKEN").is_err() {
+        let lin_missing_key: Config = toml::from_str(
+            "[tracker]\nkind = \"linear\"\nteam = \"ENG\"\ntoken_env = \"ISSUEFOX_TEST_UNSET_LINEAR_KEY\"\n",
+        )
+        .unwrap();
+        let err = build_tracker(&lin_missing_key.tracker, dir.path())
+            .err()
+            .expect("missing Linear API key should return actionable error");
+        assert!(
+            err.to_string().contains("ISSUEFOX_TEST_UNSET_LINEAR_KEY"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // When a token env var is present, LinearTracker builds cleanly.
+    let lin_cfg: Config = toml::from_str(
+        "[tracker]\nkind = \"linear\"\nteam = \"ENG\"\ntoken_env = \"CARGO_PKG_NAME\"\n",
+    )
+    .unwrap();
+    assert!(
+        build_tracker(&lin_cfg.tracker, dir.path())
+            .unwrap()
+            .is_some()
+    );
 }

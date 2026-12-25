@@ -218,14 +218,96 @@ impl ProviderKind {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackerKind {
+    #[default]
+    Github,
+    Gitlab,
+    Linear,
+}
+
+impl FromStr for TrackerKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "github" | "gh" => Ok(Self::Github),
+            "gitlab" | "gl" => Ok(Self::Gitlab),
+            "linear" => Ok(Self::Linear),
+            other => {
+                anyhow::bail!("Unknown tracker '{other}'. Valid trackers: github, gitlab, linear")
+            }
+        }
+    }
+}
+
+impl TrackerKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Gitlab => "gitlab",
+            Self::Linear => "linear",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Github => "GitHub",
+            Self::Gitlab => "GitLab",
+            Self::Linear => "Linear",
+        }
+    }
+
+    pub fn default_api_base_url(&self) -> &'static str {
+        match self {
+            Self::Github => "https://api.github.com",
+            Self::Gitlab => "https://gitlab.com/api/v4",
+            Self::Linear => "https://api.linear.app/graphql",
+        }
+    }
+
+    pub fn default_token_env(&self) -> &'static str {
+        match self {
+            Self::Github => "GITHUB_TOKEN",
+            Self::Gitlab => "GITLAB_TOKEN",
+            Self::Linear => "LINEAR_API_KEY",
+        }
+    }
+}
+
+impl fmt::Display for TrackerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Config {
     pub provider: ProviderConfig,
+    pub tracker: TrackerConfig,
     pub github: GitHubConfig,
     pub scan: ScanConfig,
     pub scoring: ScoringConfig,
     pub ci: CiConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrackerConfig {
+    pub kind: TrackerKind,
+    /// GitHub repository slug ("owner/name").
+    pub repo: Option<String>,
+    /// GitLab project ID ("12345") or path ("group/subgroup/project").
+    pub project: Option<String>,
+    /// Linear team key (e.g. "ENG") or team UUID.
+    pub team: Option<String>,
+    /// Optional API base URL override; defaults per tracker kind when unset.
+    pub api_base_url: Option<String>,
+    /// Optional token environment variable override; defaults per tracker kind when unset.
+    pub token_env: Option<String>,
+    pub labels: Vec<String>,
+    pub include_closed_days: u32,
+    pub max_open_issues: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -310,7 +392,86 @@ pub struct ScanOverrides {
     pub include_low: bool,
     pub ci_mode: bool,
     pub max_create: Option<usize>,
+    pub tracker: Option<TrackerKind>,
     pub repo_slug: Option<String>,
+    pub gitlab_project: Option<String>,
+    pub linear_team: Option<String>,
+}
+
+impl Default for TrackerConfig {
+    fn default() -> Self {
+        Self {
+            kind: TrackerKind::Github,
+            repo: None,
+            project: None,
+            team: None,
+            api_base_url: None,
+            token_env: None,
+            labels: vec!["issuefox".to_string()],
+            include_closed_days: 90,
+            max_open_issues: 200,
+        }
+    }
+}
+
+impl TrackerConfig {
+    pub fn resolved_api_base_url(&self) -> String {
+        self.api_base_url
+            .clone()
+            .unwrap_or_else(|| self.kind.default_api_base_url().to_string())
+    }
+
+    pub fn resolved_token_env(&self) -> String {
+        self.token_env
+            .clone()
+            .unwrap_or_else(|| self.kind.default_token_env().to_string())
+    }
+
+    /// Switches tracker kind and clears kind-specific connection/target settings
+    /// (`api_base_url`, `token_env`, and the previous kind's target identifier) so settings
+    /// from one tracker backend never leak into another.
+    pub fn set_kind(&mut self, kind: TrackerKind) {
+        if self.kind != kind {
+            self.api_base_url = None;
+            self.token_env = None;
+            match self.kind {
+                TrackerKind::Github => self.repo = None,
+                TrackerKind::Gitlab => self.project = None,
+                TrackerKind::Linear => self.team = None,
+            }
+            self.kind = kind;
+        }
+    }
+
+    fn apply_partial(&mut self, t: PartialTrackerConfig) {
+        if let Some(kind) = t.kind {
+            self.set_kind(kind);
+        }
+        if let Some(v) = t.repo {
+            self.repo = Some(v);
+        }
+        if let Some(v) = t.project {
+            self.project = Some(v);
+        }
+        if let Some(v) = t.team {
+            self.team = Some(v);
+        }
+        if let Some(v) = t.api_base_url {
+            self.api_base_url = Some(v);
+        }
+        if let Some(v) = t.token_env {
+            self.token_env = Some(v);
+        }
+        if let Some(v) = t.labels {
+            self.labels = v;
+        }
+        if let Some(v) = t.include_closed_days {
+            self.include_closed_days = v;
+        }
+        if let Some(v) = t.max_open_issues {
+            self.max_open_issues = v;
+        }
+    }
 }
 
 impl Default for ProviderConfig {
@@ -400,10 +561,24 @@ impl Default for CiConfig {
 #[derive(Debug, Default, Deserialize)]
 struct PartialConfig {
     provider: Option<PartialProviderConfig>,
+    tracker: Option<PartialTrackerConfig>,
     github: Option<PartialGitHubConfig>,
     scan: Option<PartialScanConfig>,
     scoring: Option<PartialScoringConfig>,
     ci: Option<PartialCiConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PartialTrackerConfig {
+    kind: Option<TrackerKind>,
+    repo: Option<String>,
+    project: Option<String>,
+    team: Option<String>,
+    api_base_url: Option<String>,
+    token_env: Option<String>,
+    labels: Option<Vec<String>>,
+    include_closed_days: Option<u32>,
+    max_open_issues: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -454,6 +629,30 @@ struct PartialCiConfig {
     auto_create_min_human_score: Option<u8>,
     auto_create_min_ai_score: Option<u8>,
     max_create: Option<usize>,
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let partial = PartialConfig::deserialize(deserializer)?;
+        let mut cfg = Self::default();
+        cfg.apply_partial(partial);
+        Ok(cfg)
+    }
+}
+
+impl<'de> Deserialize<'de> for TrackerConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let partial = PartialTrackerConfig::deserialize(deserializer)?;
+        let mut cfg = Self::default();
+        cfg.apply_partial(partial);
+        Ok(cfg)
+    }
 }
 
 impl<'de> Deserialize<'de> for ProviderConfig {
@@ -622,6 +821,26 @@ impl Config {
         {
             config.provider.scorer_thinking_level = Some(level);
         }
+        if let Ok(kind_str) = std::env::var("ISSUEFOX_TRACKER")
+            && let Ok(kind) = TrackerKind::from_str(&kind_str)
+        {
+            config.switch_tracker_kind(kind);
+        }
+        if let Ok(url) = std::env::var("ISSUEFOX_TRACKER_URL")
+            && !url.trim().is_empty()
+        {
+            config.tracker.api_base_url = Some(url.trim().to_string());
+        }
+        if let Ok(project) = std::env::var("ISSUEFOX_GITLAB_PROJECT")
+            && !project.trim().is_empty()
+        {
+            config.tracker.project = Some(project.trim().to_string());
+        }
+        if let Ok(team) = std::env::var("ISSUEFOX_LINEAR_TEAM")
+            && !team.trim().is_empty()
+        {
+            config.tracker.team = Some(team.trim().to_string());
+        }
 
         Ok(config)
     }
@@ -635,28 +854,112 @@ impl Config {
         Ok(())
     }
 
+    fn switch_tracker_kind(&mut self, kind: TrackerKind) {
+        let changed = self.tracker.kind != kind;
+        self.tracker.set_kind(kind);
+        if changed && kind == TrackerKind::Github {
+            self.hydrate_tracker_from_github();
+        }
+    }
+
+    fn hydrate_tracker_from_github(&mut self) {
+        let defaults = GitHubConfig::default();
+        if self.tracker.repo.is_none() && self.github.repo.is_some() {
+            self.tracker.repo = self.github.repo.clone();
+        }
+        if self.tracker.api_base_url.is_none() && self.github.api_base_url != defaults.api_base_url
+        {
+            self.tracker.api_base_url = Some(self.github.api_base_url.clone());
+        }
+        if self.tracker.token_env.is_none() && self.github.token_env != defaults.token_env {
+            self.tracker.token_env = Some(self.github.token_env.clone());
+        }
+        if self.github.labels != defaults.labels {
+            self.tracker.labels = self.github.labels.clone();
+        }
+        if self.github.include_closed_days != defaults.include_closed_days {
+            self.tracker.include_closed_days = self.github.include_closed_days;
+        }
+        if self.github.max_open_issues != defaults.max_open_issues {
+            self.tracker.max_open_issues = self.github.max_open_issues;
+        }
+    }
+
     fn apply_partial(&mut self, partial: PartialConfig) {
         if let Some(p) = partial.provider {
             self.provider.apply_partial(p);
         }
+
+        // If a higher-precedence config file contains only a legacy `[github]` section (no
+        // `[tracker]` section), switch tracker kind back to GitHub so repo-level legacy configs
+        // properly override a user-level non-GitHub `[tracker]`.
+        if partial.github.is_some() && partial.tracker.is_none() {
+            self.tracker.set_kind(TrackerKind::Github);
+        }
+
+        // Apply legacy `[github]` first so `[tracker]` in the same file always takes precedence.
+        // Mirror `[github]` fields onto `self.tracker` only when the effective tracker kind for
+        // this file remains GitHub, preserving `self.github` separately for hybrid setups
+        // (e.g. Linear issues + GitHub PR comments).
+        let effective_kind = partial
+            .tracker
+            .as_ref()
+            .and_then(|t| t.kind)
+            .unwrap_or(self.tracker.kind);
         if let Some(g) = partial.github {
+            let mirror_to_tracker = effective_kind == TrackerKind::Github;
             if let Some(v) = g.repo {
+                if mirror_to_tracker {
+                    self.tracker.repo = Some(v.clone());
+                }
                 self.github.repo = Some(v);
             }
             if let Some(v) = g.api_base_url {
+                if mirror_to_tracker {
+                    self.tracker.api_base_url = Some(v.clone());
+                }
                 self.github.api_base_url = v;
             }
             if let Some(v) = g.token_env {
+                if mirror_to_tracker {
+                    self.tracker.token_env = Some(v.clone());
+                }
                 self.github.token_env = v;
             }
             if let Some(v) = g.labels {
+                if mirror_to_tracker {
+                    self.tracker.labels = v.clone();
+                }
                 self.github.labels = v;
             }
             if let Some(v) = g.include_closed_days {
+                if mirror_to_tracker {
+                    self.tracker.include_closed_days = v;
+                }
                 self.github.include_closed_days = v;
             }
             if let Some(v) = g.max_open_issues {
+                if mirror_to_tracker {
+                    self.tracker.max_open_issues = v;
+                }
                 self.github.max_open_issues = v;
+            }
+        }
+        if let Some(t) = partial.tracker {
+            self.tracker.apply_partial(t);
+            if self.tracker.kind == TrackerKind::Github {
+                if let Some(ref repo) = self.tracker.repo {
+                    self.github.repo = Some(repo.clone());
+                }
+                if let Some(ref api_base_url) = self.tracker.api_base_url {
+                    self.github.api_base_url = api_base_url.clone();
+                }
+                if let Some(ref token_env) = self.tracker.token_env {
+                    self.github.token_env = token_env.clone();
+                }
+                self.github.labels = self.tracker.labels.clone();
+                self.github.include_closed_days = self.tracker.include_closed_days;
+                self.github.max_open_issues = self.tracker.max_open_issues;
             }
         }
         if let Some(s) = partial.scan {
@@ -756,8 +1059,18 @@ impl Config {
         if let Some(max_c) = ov.max_create {
             self.ci.max_create = max_c;
         }
+        if let Some(kind) = ov.tracker {
+            self.switch_tracker_kind(kind);
+        }
         if let Some(ref slug) = ov.repo_slug {
             self.github.repo = Some(slug.clone());
+            self.tracker.repo = Some(slug.clone());
+        }
+        if let Some(ref project) = ov.gitlab_project {
+            self.tracker.project = Some(project.clone());
+        }
+        if let Some(ref team) = ov.linear_team {
+            self.tracker.team = Some(team.clone());
         }
     }
 
@@ -781,9 +1094,15 @@ timeout_secs = 120
 max_context_chars = 120000
 resolve_latest = false                 # Set true to dynamically pick the newest model from models.dev
 
-[github]
-# repo = "owner/name"                  # Auto-detected from git remote 'origin' if omitted
-token_env = "GITHUB_TOKEN"
+[tracker]
+# Supported issue trackers: github | gitlab | linear
+# (Legacy [github] sections remain fully supported for backward compatibility.)
+kind = "github"
+# repo = "owner/name"                  # GitHub: auto-detected from git remote 'origin' if omitted
+# project = "group/subgroup/project"   # GitLab: project ID or path (auto-detected from origin if omitted)
+# team = "ENG"                         # Linear: team key (e.g. "ENG") or team UUID
+# api_base_url = "https://api.github.com"  # Defaults per kind (GitLab: https://gitlab.com/api/v4, Linear: https://api.linear.app/graphql)
+# token_env = "GITHUB_TOKEN"           # Defaults per kind (GitLab: GITLAB_TOKEN, Linear: LINEAR_API_KEY)
 labels = ["issuefox"]
 include_closed_days = 90
 max_open_issues = 200
@@ -1011,5 +1330,215 @@ supports_tools = true
             toml::from_str("[provider]\nkind = \"openai\"\nsupports_tools = true\n").unwrap();
         assert!(direct_explicit.provider.supports_tools);
         assert!(direct_explicit.provider.supports_tools_explicit);
+    }
+
+    #[test]
+    fn tracker_config_supports_github_gitlab_linear_and_legacy_github_compat() {
+        // Legacy [github]-only config mirrors cleanly into cfg.tracker.
+        let legacy: Config = toml::from_str(
+            r#"
+[github]
+repo = "octo/demo"
+api_base_url = "https://ghe.internal/api/v3"
+token_env = "GHE_TOKEN"
+labels = ["issuefox", "legacy"]
+include_closed_days = 30
+max_open_issues = 75
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.tracker.kind, TrackerKind::Github);
+        assert_eq!(legacy.tracker.repo.as_deref(), Some("octo/demo"));
+        assert_eq!(
+            legacy.tracker.resolved_api_base_url(),
+            "https://ghe.internal/api/v3"
+        );
+        assert_eq!(legacy.tracker.resolved_token_env(), "GHE_TOKEN");
+        assert_eq!(legacy.tracker.labels, vec!["issuefox", "legacy"]);
+        assert_eq!(legacy.tracker.include_closed_days, 30);
+        assert_eq!(legacy.tracker.max_open_issues, 75);
+
+        // GitLab [tracker] config uses GitLab defaults when api_base_url / token_env omitted.
+        let gitlab: Config = toml::from_str(
+            r#"
+[tracker]
+kind = "gitlab"
+project = "acme/platform/api"
+labels = ["issuefox", "backend"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(gitlab.tracker.kind, TrackerKind::Gitlab);
+        assert_eq!(gitlab.tracker.project.as_deref(), Some("acme/platform/api"));
+        assert_eq!(
+            gitlab.tracker.resolved_api_base_url(),
+            "https://gitlab.com/api/v4"
+        );
+        assert_eq!(gitlab.tracker.resolved_token_env(), "GITLAB_TOKEN");
+        assert_eq!(gitlab.tracker.labels, vec!["issuefox", "backend"]);
+
+        // Linear [tracker] config alongside [github] preserves GitHub PR config without bleeding
+        // GitHub URLs/tokens into Linear.
+        let hybrid: Config = toml::from_str(
+            r#"
+[github]
+repo = "acme/web"
+api_base_url = "https://ghe.corp/api/v3"
+token_env = "GHE_TOKEN"
+
+[tracker]
+kind = "linear"
+team = "ENG"
+"#,
+        )
+        .unwrap();
+        assert_eq!(hybrid.tracker.kind, TrackerKind::Linear);
+        assert_eq!(hybrid.tracker.team.as_deref(), Some("ENG"));
+        assert_eq!(
+            hybrid.tracker.resolved_api_base_url(),
+            "https://api.linear.app/graphql"
+        );
+        assert_eq!(hybrid.tracker.resolved_token_env(), "LINEAR_API_KEY");
+        assert_eq!(hybrid.github.repo.as_deref(), Some("acme/web"));
+        assert_eq!(hybrid.github.api_base_url, "https://ghe.corp/api/v3");
+        assert_eq!(hybrid.github.token_env, "GHE_TOKEN");
+
+        // Layering: user config has [github], repo config switches to [tracker] kind = "linear".
+        let mut layered = Config::default();
+        layered.apply_partial(
+            toml::from_str(
+                r#"
+[github]
+repo = "user/default"
+token_env = "CUSTOM_GH_TOKEN"
+api_base_url = "https://ghe.user/api/v3"
+"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(layered.tracker.resolved_token_env(), "CUSTOM_GH_TOKEN");
+        layered.apply_partial(
+            toml::from_str(
+                r#"
+[tracker]
+kind = "linear"
+team = "CORE"
+"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(layered.tracker.kind, TrackerKind::Linear);
+        assert_eq!(layered.tracker.team.as_deref(), Some("CORE"));
+        assert_eq!(layered.tracker.resolved_token_env(), "LINEAR_API_KEY");
+        assert_eq!(
+            layered.tracker.resolved_api_base_url(),
+            "https://api.linear.app/graphql"
+        );
+        assert_eq!(layered.tracker.repo, None);
+        assert_eq!(layered.github.token_env, "CUSTOM_GH_TOKEN");
+
+        // Same file with both [github] and [tracker] (kind = github): [tracker] wins.
+        let both_gh: Config = toml::from_str(
+            r#"
+[github]
+repo = "old/repo"
+labels = ["old"]
+
+[tracker]
+kind = "github"
+repo = "new/repo"
+labels = ["new"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(both_gh.tracker.repo.as_deref(), Some("new/repo"));
+        assert_eq!(both_gh.tracker.labels, vec!["new"]);
+        assert_eq!(both_gh.github.repo.as_deref(), Some("new/repo"));
+
+        // Layering: user `[tracker] kind = "github"` with custom URL/token overridden by repo
+        // `[tracker] kind = "linear"` must NOT leak GitHub URL/token into Linear.
+        let mut tracker_switch = Config::default();
+        tracker_switch.apply_partial(
+            toml::from_str(
+                r#"
+[tracker]
+kind = "github"
+api_base_url = "https://ghe.user/api/v3"
+token_env = "USER_GHE_TOKEN"
+"#,
+            )
+            .unwrap(),
+        );
+        tracker_switch.apply_partial(
+            toml::from_str(
+                r#"
+[tracker]
+kind = "linear"
+team = "ENG"
+"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(tracker_switch.tracker.kind, TrackerKind::Linear);
+        assert_eq!(
+            tracker_switch.tracker.resolved_api_base_url(),
+            "https://api.linear.app/graphql"
+        );
+        assert_eq!(
+            tracker_switch.tracker.resolved_token_env(),
+            "LINEAR_API_KEY"
+        );
+
+        // Layering: user `[tracker] kind = "gitlab"` overridden by legacy `[github]`-only repo config.
+        let mut legacy_over_gitlab = Config::default();
+        legacy_over_gitlab.apply_partial(
+            toml::from_str(
+                r#"
+[tracker]
+kind = "gitlab"
+project = "acme/global"
+api_base_url = "https://gitlab.corp/api/v4"
+token_env = "CORP_GL_TOKEN"
+"#,
+            )
+            .unwrap(),
+        );
+        legacy_over_gitlab.apply_partial(
+            toml::from_str(
+                r#"
+[github]
+repo = "octo/legacy-repo"
+"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(legacy_over_gitlab.tracker.kind, TrackerKind::Github);
+        assert_eq!(
+            legacy_over_gitlab.tracker.repo.as_deref(),
+            Some("octo/legacy-repo")
+        );
+        assert_eq!(
+            legacy_over_gitlab.tracker.resolved_api_base_url(),
+            "https://api.github.com"
+        );
+        assert_eq!(
+            legacy_over_gitlab.tracker.resolved_token_env(),
+            "GITHUB_TOKEN"
+        );
+
+        // CLI `--tracker github` on a hybrid `[github]` + `[tracker] kind = "linear"` config
+        // hydrates GitHub settings from `[github]`.
+        let mut hybrid_override = hybrid.clone();
+        hybrid_override.apply_overrides(&ScanOverrides {
+            tracker: Some(TrackerKind::Github),
+            ..ScanOverrides::default()
+        });
+        assert_eq!(hybrid_override.tracker.kind, TrackerKind::Github);
+        assert_eq!(hybrid_override.tracker.repo.as_deref(), Some("acme/web"));
+        assert_eq!(
+            hybrid_override.tracker.resolved_api_base_url(),
+            "https://ghe.corp/api/v3"
+        );
+        assert_eq!(hybrid_override.tracker.resolved_token_env(), "GHE_TOKEN");
     }
 }

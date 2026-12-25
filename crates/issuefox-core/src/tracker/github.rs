@@ -4,17 +4,15 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::scoring::{extract_fingerprint_marker, has_fingerprint_marker};
 use crate::tracker::{
-    CreatedIssue, ExistingIssue, FetchIssuesOptions, IssueComment, IssueTracker, NewIssueRequest,
-    PR_COMMENT_MARKER, PrComment,
+    CreatedIssue, ExistingIssue, FetchIssuesOptions, IssueComment, IssueTracker, MAX_COMMENT_PAGES,
+    NewIssueRequest, PR_COMMENT_MARKER, PrComment, RetryPolicy, send_with_retry,
 };
-
-const MAX_COMMENT_PAGES: usize = 20;
 
 pub struct GitHubTracker {
     client: Client,
@@ -148,7 +146,9 @@ impl GitHubTracker {
                 url.push_str(&format!("&since={s}"));
             }
 
-            let resp = self.send_with_retry(|| self.client.get(&url)).await?;
+            let resp = self
+                .send_with_retry(RetryPolicy::Idempotent, || self.client.get(&url))
+                .await?;
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
@@ -209,7 +209,9 @@ impl GitHubTracker {
             self.api_base_url, self.repo_slug, issue_number, page
         );
 
-        let resp = self.send_with_retry(|| self.client.get(&url)).await?;
+        let resp = self
+            .send_with_retry(RetryPolicy::Idempotent, || self.client.get(&url))
+            .await?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
@@ -279,33 +281,15 @@ impl GitHubTracker {
         Ok(None)
     }
 
-    async fn send_with_retry<F>(&self, build_req: F) -> Result<reqwest::Response>
+    async fn send_with_retry<F>(
+        &self,
+        policy: RetryPolicy,
+        build_req: F,
+    ) -> Result<reqwest::Response>
     where
         F: Fn() -> reqwest::RequestBuilder,
     {
-        let mut attempt = 0u32;
-        loop {
-            let resp = build_req()
-                .send()
-                .await
-                .context("GitHub HTTP request failed")?;
-            let status = resp.status();
-            let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
-
-            if !retryable || attempt >= 3 {
-                return Ok(resp);
-            }
-
-            let delay_secs = resp
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(1u64 << attempt);
-
-            attempt += 1;
-            tokio::time::sleep(Duration::from_secs(delay_secs.min(10))).await;
-        }
+        send_with_retry("GitHub", policy, build_req).await
     }
 }
 
@@ -336,7 +320,9 @@ impl IssueTracker for GitHubTracker {
         };
 
         let resp = self
-            .send_with_retry(|| self.client.post(&url).json(&payload))
+            .send_with_retry(RetryPolicy::RateLimitOnly, || {
+                self.client.post(&url).json(&payload)
+            })
             .await?;
         let status = resp.status();
         if !status.is_success() {
@@ -383,7 +369,9 @@ impl IssueTracker for GitHubTracker {
         );
         let payload = GhCommentPayload { body };
         let resp = self
-            .send_with_retry(|| self.client.post(&url).json(&payload))
+            .send_with_retry(RetryPolicy::RateLimitOnly, || {
+                self.client.post(&url).json(&payload)
+            })
             .await?;
         let status = resp.status();
         if !status.is_success() {
@@ -428,7 +416,9 @@ impl IssueTracker for GitHubTracker {
                 self.api_base_url, self.repo_slug, comment_id
             );
             let resp = self
-                .send_with_retry(|| self.client.patch(&url).json(&payload))
+                .send_with_retry(RetryPolicy::Idempotent, || {
+                    self.client.patch(&url).json(&payload)
+                })
                 .await?;
             let status = resp.status();
             if status == StatusCode::FORBIDDEN {
@@ -462,7 +452,9 @@ impl IssueTracker for GitHubTracker {
             self.api_base_url, self.repo_slug, pr_number
         );
         let resp = self
-            .send_with_retry(|| self.client.post(&url).json(&payload))
+            .send_with_retry(RetryPolicy::RateLimitOnly, || {
+                self.client.post(&url).json(&payload)
+            })
             .await?;
         let status = resp.status();
         if !status.is_success() {
