@@ -776,3 +776,213 @@ async fn pipeline_passes_distinct_thinking_levels_to_scout_and_skeptic_on_gemini
     assert_eq!(out.suggestions.len(), 1);
     assert_eq!(out.suggestions[0].title, "Avoid unwrap in run()");
 }
+
+#[tokio::test]
+async fn pipeline_auto_disables_tools_and_clamps_context_from_cached_catalog_offline() {
+    let dir = tempdir().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.email", "dev@example.com"]);
+    git(dir.path(), &["config", "user.name", "Dev"]);
+
+    std::fs::write(dir.path().join("big.rs"), "pub fn init() {}\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "init"]);
+
+    // Create a large diff (> 40,000 chars) so context clamping visibly truncates it.
+    let mut big_content = String::from("pub fn init() {}\n");
+    for i in 0..800 {
+        big_content.push_str(&format!(
+            "pub fn helper_{i:04}(x: &str) -> u32 {{ x.parse().unwrap() }}\n"
+        ));
+    }
+    std::fs::write(dir.path().join("big.rs"), &big_content).unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "add large module"]);
+
+    // Write a cached models.dev.json for a small-context, non-tool-calling model.
+    let cache_dir = tempdir().unwrap();
+    std::fs::write(
+        cache_dir.path().join("models.dev.json"),
+        json!({
+            "openai": {
+                "id": "openai",
+                "name": "OpenAI",
+                "models": {
+                    "o1-mini-test": {
+                        "id": "o1-mini-test",
+                        "name": "o1-mini test",
+                        "tool_call": false,
+                        "limit": { "context": 8192, "output": 4096 }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Catalog server expects ZERO requests (proving cached metadata is used offline without blocking).
+    let catalog_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&catalog_server)
+        .await;
+
+    let llm_server = MockServer::start().await;
+
+    // Scout returns valid single-shot candidates.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("IssueFox Scout"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "candidates": [{
+                            "id": "c1",
+                            "title": "Avoid unwrap in helper_0000",
+                            "category": "bugs",
+                            "summary": "helper_0000 panics on parse error.",
+                            "why_it_matters": "Invalid input crashes at runtime.",
+                            "evidence": ["big.rs:2 (helper_0000)"],
+                            "acceptance_criteria": ["Return Result instead of unwrap"],
+                            "related_issue": null
+                        }]
+                    })).unwrap()
+                }
+            }]
+        })))
+        .mount(&llm_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("IssueFox Skeptic"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::to_string(&json!({
+                        "ratings": [{
+                            "candidate_id": "c1",
+                            "keep": true,
+                            "human_value": 8,
+                            "ai_readiness": 9,
+                            "duplicate_of": null,
+                            "witty_rationale": "800 unwraps walk into production.",
+                            "critique_notes": "Concrete crash risk."
+                        }]
+                    })).unwrap()
+                }
+            }]
+        })))
+        .mount(&llm_server)
+        .await;
+
+    // 1. Default config (supports_tools not forced): tools auto-disabled & context clamped to 24,576.
+    let config = Config {
+        provider: ProviderConfig {
+            kind: ProviderKind::Openai,
+            model: Some("o1-mini-test".into()),
+            scorer_model: Some("o1-mini-test".into()),
+            base_url: Some(format!("{}/v1", llm_server.uri())),
+            api_key_env: Some("CARGO_PKG_NAME".into()),
+            supports_tools: true,
+            supports_tools_explicit: false,
+            max_context_chars: 120_000,
+            timeout_secs: 30,
+            catalog_url: format!("{}/api.json", catalog_server.uri()),
+            catalog_cache_dir: Some(cache_dir.path().to_path_buf()),
+            ..ProviderConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let mut events = Vec::new();
+    let out = run_scan_pipeline(
+        &ScanPipelineOptions {
+            repo_root: dir.path(),
+            config: &config,
+            scope: ScopeSelection::Range("HEAD~1..HEAD".into()),
+            fetch_existing_issues: false,
+            tracker: None,
+        },
+        |ev| events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ProgressEvent::ToolsAutoDisabled { model, .. } if model == "o1-mini-test"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ProgressEvent::ContextBudgetClamped {
+            model,
+            context_window: 8_192,
+            configured_chars: 120_000,
+            clamped_chars: 24_576,
+        } if model == "o1-mini-test"
+    )));
+    // Clamped code budget is 80% of 24,576 (~19,661 chars) plus truncation marker.
+    assert!(out.scope.diff_text.contains("[truncated]"));
+    assert!(out.scope.diff_text.len() <= 24_576);
+
+    let requests = llm_server.received_requests().await.unwrap();
+    let scout_req = requests
+        .iter()
+        .find(|r| String::from_utf8_lossy(&r.body).contains("IssueFox Scout"))
+        .expect("expected Scout request");
+    let scout_json: serde_json::Value = serde_json::from_slice(&scout_req.body).unwrap();
+    assert!(
+        scout_json.get("tools").is_none(),
+        "expected single-shot Scout request with no tools, got: {scout_json}"
+    );
+
+    // 2. Explicitly forced supports_tools = true: keeps tools enabled, still clamps context.
+    let mut forced_config = config.clone();
+    forced_config.provider.supports_tools_explicit = true;
+
+    let mut forced_events = Vec::new();
+    run_scan_pipeline(
+        &ScanPipelineOptions {
+            repo_root: dir.path(),
+            config: &forced_config,
+            scope: ScopeSelection::Range("HEAD~1..HEAD".into()),
+            fetch_existing_issues: false,
+            tracker: None,
+        },
+        |ev| forced_events.push(ev),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !forced_events
+            .iter()
+            .any(|e| matches!(e, ProgressEvent::ToolsAutoDisabled { .. }))
+    );
+    assert!(
+        forced_events
+            .iter()
+            .any(|e| matches!(e, ProgressEvent::ContextBudgetClamped { .. }))
+    );
+
+    let all_requests = llm_server.received_requests().await.unwrap();
+    let forced_scout_req = all_requests
+        .iter()
+        .skip(requests.len())
+        .find(|r| String::from_utf8_lossy(&r.body).contains("IssueFox Scout"))
+        .expect("expected forced Scout request");
+    let forced_scout_json: serde_json::Value =
+        serde_json::from_slice(&forced_scout_req.body).unwrap();
+    assert!(
+        forced_scout_json
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .is_some_and(|arr| !arr.is_empty()),
+        "expected tools to remain enabled when explicitly forced"
+    );
+}

@@ -5,9 +5,10 @@ use anyhow::Result;
 use crate::agent::scout::{ScoutParams, run_scout};
 use crate::agent::skeptic::run_skeptic;
 use crate::catalog::{
-    ModelInfo, estimate_run_cost, list_models_from_catalog, resolve_runtime_models_with_catalog,
+    ModelInfo, curated_models, estimate_run_cost, find_model_info, list_models_from_catalog,
+    load_cached_catalog, lookup_cached_model_info, resolve_runtime_models_with_catalog,
 };
-use crate::config::Config;
+use crate::config::{Config, ProviderConfig};
 use crate::git::{CodeScope, ScopeSelection, collect_scope};
 use crate::llm::{TokenUsage, build_provider};
 use crate::scoring::{FilterOptions, ScoredSuggestion, combine_and_filter};
@@ -35,6 +36,105 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+const CHARS_PER_TOKEN_ESTIMATE: u128 = 4;
+const CONTEXT_BUDGET_NUMERATOR: u128 = 3;
+const CONTEXT_BUDGET_DENOMINATOR: u128 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextClampInfo {
+    pub context_window: u64,
+    pub configured_chars: usize,
+    pub clamped_chars: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelAdjustments {
+    pub supports_tools: bool,
+    pub max_context_chars: usize,
+    pub tools_auto_disabled: bool,
+    pub context_clamped: Option<ContextClampInfo>,
+}
+
+/// Computes the recommended prompt context character budget (~75% of `context_window * 4` chars),
+/// reserving ~25% headroom for the system prompt, issue list, tool turns, and model output.
+pub fn recommended_max_context_chars(context_window: u64) -> Option<usize> {
+    if context_window == 0 {
+        return None;
+    }
+    let budget_u128 =
+        u128::from(context_window) * CHARS_PER_TOKEN_ESTIMATE * CONTEXT_BUDGET_NUMERATOR
+            / CONTEXT_BUDGET_DENOMINATOR;
+    let budget = usize::try_from(budget_u128).unwrap_or(usize::MAX);
+    Some(budget.max(1))
+}
+
+/// Derives effective `supports_tools` and `max_context_chars` from cached/resolved catalog metadata
+/// without overriding an explicitly configured `supports_tools = true`.
+pub fn resolve_model_adjustments(
+    provider_cfg: &ProviderConfig,
+    model_info: Option<&ModelInfo>,
+) -> ModelAdjustments {
+    let mut supports_tools = provider_cfg.supports_tools;
+    let mut tools_auto_disabled = false;
+
+    if supports_tools
+        && provider_cfg.max_tool_turns > 0
+        && !provider_cfg.supports_tools_explicit
+        && model_info.and_then(|m| m.tool_call) == Some(false)
+    {
+        supports_tools = false;
+        tools_auto_disabled = true;
+    }
+
+    let mut max_context_chars = provider_cfg.max_context_chars;
+    let mut context_clamped = None;
+
+    if let Some(context_window) = model_info.and_then(|m| m.context_window)
+        && let Some(limit_chars) = recommended_max_context_chars(context_window)
+        && max_context_chars > limit_chars
+    {
+        context_clamped = Some(ContextClampInfo {
+            context_window,
+            configured_chars: max_context_chars,
+            clamped_chars: limit_chars,
+        });
+        max_context_chars = limit_chars;
+    }
+
+    ModelAdjustments {
+        supports_tools,
+        max_context_chars,
+        tools_auto_disabled,
+        context_clamped,
+    }
+}
+
+fn merge_model_metadata(
+    primary: Option<ModelInfo>,
+    fallback: Option<ModelInfo>,
+) -> Option<ModelInfo> {
+    match (primary, fallback) {
+        (Some(mut p), Some(f)) => {
+            if p.tool_call.is_none() {
+                p.tool_call = f.tool_call;
+            }
+            if p.context_window.is_none() {
+                p.context_window = f.context_window;
+            }
+            if p.max_output.is_none() {
+                p.max_output = f.max_output;
+            }
+            if p.pricing.is_none() {
+                p.pricing = f.pricing;
+            }
+            Some(p)
+        }
+        (Some(p), None) => Some(p),
+        (None, Some(f)) => Some(f),
+        (None, None) => None,
+    }
+}
+
 /// Structured lifecycle events emitted by `run_scan_pipeline` so any frontend
 /// (CLI, TUI, MCP server, CI runner) can render progress in its own way.
 #[derive(Debug, Clone)]
@@ -47,6 +147,16 @@ pub enum ProgressEvent {
         provider: String,
         scout_model: String,
         scorer_model: String,
+    },
+    ToolsAutoDisabled {
+        model: String,
+        reason: String,
+    },
+    ContextBudgetClamped {
+        model: String,
+        context_window: u64,
+        configured_chars: usize,
+        clamped_chars: usize,
     },
     IssuesFetched {
         count: usize,
@@ -98,7 +208,7 @@ where
     F: FnMut(ProgressEvent),
 {
     let cfg = opts.config;
-    let scope = collect_scope(
+    let mut scope = collect_scope(
         opts.repo_root,
         opts.scope.clone(),
         &cfg.scan.ignore_paths,
@@ -136,21 +246,87 @@ where
         });
     }
 
-    let (scout_model, scorer_model, resolved_catalog) = if cfg.provider.wants_dynamic_latest() {
-        let (scout, scorer, models) = resolve_runtime_models_with_catalog(&cfg.provider).await;
-        (scout, scorer, Some(models))
-    } else {
-        (
-            cfg.provider.resolved_model(),
-            cfg.provider.resolved_scorer_model(),
-            None,
-        )
-    };
+    let (scout_model, scorer_model, resolved_catalog, model_info) =
+        if cfg.provider.wants_dynamic_latest() {
+            let (scout, scorer, models) = resolve_runtime_models_with_catalog(&cfg.provider).await;
+            let primary = find_model_info(&models, &scout).cloned();
+            let needs_fallback = primary
+                .as_ref()
+                .is_none_or(|m| m.tool_call.is_none() || m.context_window.is_none());
+            let fallback = if needs_fallback {
+                let kind = cfg.provider.kind;
+                let catalog_url = cfg.provider.catalog_url.clone();
+                let cache_dir = cfg.provider.catalog_cache_dir.clone();
+                let model_id = scout.clone();
+                tokio::task::spawn_blocking(move || {
+                    lookup_cached_model_info(kind, &catalog_url, cache_dir.as_deref(), &model_id)
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            let merged = merge_model_metadata(primary, fallback);
+            (scout, scorer, Some(models), merged)
+        } else {
+            let scout = cfg.provider.resolved_model();
+            let scorer = cfg.provider.resolved_scorer_model();
+            let kind = cfg.provider.kind;
+            let catalog_url = cfg.provider.catalog_url.clone();
+            let cache_dir = cfg.provider.catalog_cache_dir.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                load_cached_catalog(kind, &catalog_url, cache_dir.as_deref())
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let (fresh_models, info) = match cached {
+                Some(cached) => {
+                    let info = find_model_info(&cached.models, &scout)
+                        .cloned()
+                        .or_else(|| find_model_info(&curated_models(kind), &scout).cloned());
+                    let fresh_models = if cached.fresh {
+                        Some(cached.models)
+                    } else {
+                        None
+                    };
+                    (fresh_models, info)
+                }
+                None => (
+                    None,
+                    find_model_info(&curated_models(kind), &scout).cloned(),
+                ),
+            };
+            (scout, scorer, fresh_models, info)
+        };
+
+    let adjustments = resolve_model_adjustments(&cfg.provider, model_info.as_ref());
+    if adjustments.max_context_chars < cfg.provider.max_context_chars {
+        scope.clamp_to_budget(adjustments.max_context_chars);
+    }
+
     on_progress(ProgressEvent::ModelsResolved {
         provider: cfg.provider.kind.as_str().to_string(),
         scout_model: scout_model.clone(),
         scorer_model: scorer_model.clone(),
     });
+
+    if adjustments.tools_auto_disabled {
+        on_progress(ProgressEvent::ToolsAutoDisabled {
+            model: scout_model.clone(),
+            reason: "catalog metadata reports tool_call = false".to_string(),
+        });
+    }
+    if let Some(clamp) = adjustments.context_clamped {
+        on_progress(ProgressEvent::ContextBudgetClamped {
+            model: scout_model.clone(),
+            context_window: clamp.context_window,
+            configured_chars: clamp.configured_chars,
+            clamped_chars: clamp.clamped_chars,
+        });
+    }
 
     // When models were statically configured, fetch pricing catalog in the background so it
     // overlaps with issue fetching and LLM calls instead of blocking Stage 1 startup.
@@ -158,8 +334,9 @@ where
         if resolved_catalog.is_none() && cfg.provider.kind.models_dev_provider_id().is_some() {
             let kind = cfg.provider.kind;
             let catalog_url = cfg.provider.catalog_url.clone();
+            let cache_dir = cfg.provider.catalog_cache_dir.clone();
             Some(AbortOnDrop::new(tokio::spawn(async move {
-                list_models_from_catalog(kind, &catalog_url, None, false)
+                list_models_from_catalog(kind, &catalog_url, cache_dir.as_deref(), false)
                     .await
                     .models
             })))
@@ -210,7 +387,7 @@ where
             focus: &cfg.scan.default_focus,
             model: &scout_model,
             thinking_level: cfg.provider.resolved_thinking_level(),
-            supports_tools: cfg.provider.supports_tools,
+            supports_tools: adjustments.supports_tools,
             max_tool_turns: cfg.provider.max_tool_turns,
             max_candidates,
         },
@@ -282,4 +459,169 @@ where
         estimated_cost_usd,
         empty_scope: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_model(tool_call: Option<bool>, context_window: Option<u64>) -> ModelInfo {
+        ModelInfo {
+            id: "test-model".into(),
+            name: "Test Model".into(),
+            provider: "openai".into(),
+            context_window,
+            max_output: Some(4_096),
+            tool_call,
+            reasoning: None,
+            release_date: None,
+            recommended_role: None,
+            pricing: None,
+        }
+    }
+
+    #[test]
+    fn auto_disables_tools_when_catalog_reports_false_and_not_forced() {
+        let cfg = ProviderConfig::default();
+        let model = sample_model(Some(false), Some(128_000));
+
+        let adj = resolve_model_adjustments(&cfg, Some(&model));
+        assert!(!adj.supports_tools);
+        assert!(adj.tools_auto_disabled);
+        assert_eq!(adj.max_context_chars, cfg.max_context_chars);
+        assert_eq!(adj.context_clamped, None);
+    }
+
+    #[test]
+    fn preserves_tools_when_user_explicitly_forced_supports_tools() {
+        let cfg = ProviderConfig {
+            supports_tools: true,
+            supports_tools_explicit: true,
+            ..ProviderConfig::default()
+        };
+        let model = sample_model(Some(false), Some(128_000));
+
+        let adj = resolve_model_adjustments(&cfg, Some(&model));
+        assert!(adj.supports_tools);
+        assert!(!adj.tools_auto_disabled);
+    }
+
+    #[test]
+    fn skips_auto_disable_notice_when_tools_already_disabled_or_supported() {
+        let disabled_cfg = ProviderConfig {
+            supports_tools: false,
+            ..ProviderConfig::default()
+        };
+        let no_tool_model = sample_model(Some(false), Some(128_000));
+        let adj = resolve_model_adjustments(&disabled_cfg, Some(&no_tool_model));
+        assert!(!adj.supports_tools);
+        assert!(!adj.tools_auto_disabled);
+
+        let zero_turns_cfg = ProviderConfig {
+            max_tool_turns: 0,
+            ..ProviderConfig::default()
+        };
+        let adj_zero = resolve_model_adjustments(&zero_turns_cfg, Some(&no_tool_model));
+        assert!(adj_zero.supports_tools);
+        assert!(!adj_zero.tools_auto_disabled);
+
+        let default_cfg = ProviderConfig::default();
+        let tool_model = sample_model(Some(true), Some(128_000));
+        let adj_supported = resolve_model_adjustments(&default_cfg, Some(&tool_model));
+        assert!(adj_supported.supports_tools);
+        assert!(!adj_supported.tools_auto_disabled);
+
+        let unknown_tool_model = sample_model(None, Some(128_000));
+        let adj_unknown = resolve_model_adjustments(&default_cfg, Some(&unknown_tool_model));
+        assert!(adj_unknown.supports_tools);
+        assert!(!adj_unknown.tools_auto_disabled);
+    }
+
+    #[test]
+    fn clamps_max_context_chars_to_75_percent_of_context_window() {
+        assert_eq!(recommended_max_context_chars(0), None);
+        assert_eq!(recommended_max_context_chars(8_192), Some(24_576));
+        assert_eq!(recommended_max_context_chars(32_768), Some(98_304));
+        assert_eq!(recommended_max_context_chars(128_000), Some(384_000));
+
+        // Default 120,000 exceeds 75% of 8,192 * 4 (24,576) -> clamped
+        let cfg = ProviderConfig::default();
+        let small_model = sample_model(Some(true), Some(8_192));
+        let adj = resolve_model_adjustments(&cfg, Some(&small_model));
+        assert_eq!(adj.max_context_chars, 24_576);
+        assert_eq!(
+            adj.context_clamped,
+            Some(ContextClampInfo {
+                context_window: 8_192,
+                configured_chars: 120_000,
+                clamped_chars: 24_576,
+            })
+        );
+
+        // User already configured smaller budget -> no clamp
+        let small_cfg = ProviderConfig {
+            max_context_chars: 20_000,
+            ..ProviderConfig::default()
+        };
+        let adj_small = resolve_model_adjustments(&small_cfg, Some(&small_model));
+        assert_eq!(adj_small.max_context_chars, 20_000);
+        assert_eq!(adj_small.context_clamped, None);
+
+        // Large context window -> no clamp
+        let large_model = sample_model(Some(true), Some(200_000));
+        let adj_large = resolve_model_adjustments(&cfg, Some(&large_model));
+        assert_eq!(adj_large.max_context_chars, 120_000);
+        assert_eq!(adj_large.context_clamped, None);
+
+        // Missing or zero context window -> no clamp
+        let zero_ctx = sample_model(Some(true), Some(0));
+        assert_eq!(
+            resolve_model_adjustments(&cfg, Some(&zero_ctx)).context_clamped,
+            None
+        );
+        assert_eq!(resolve_model_adjustments(&cfg, None).context_clamped, None);
+    }
+
+    #[test]
+    fn merges_missing_metadata_from_curated_fallback_without_overwriting_primary() {
+        let live_partial = ModelInfo {
+            id: "qwen2.5-coder:14b".into(),
+            name: "qwen2.5-coder:14b".into(),
+            provider: "ollama".into(),
+            context_window: None,
+            max_output: None,
+            tool_call: None,
+            reasoning: None,
+            release_date: None,
+            recommended_role: None,
+            pricing: None,
+        };
+        let curated = ModelInfo {
+            id: "qwen2.5-coder:14b".into(),
+            name: "Qwen 2.5 Coder 14B".into(),
+            provider: "ollama".into(),
+            context_window: Some(32_768),
+            max_output: Some(8_192),
+            tool_call: Some(true),
+            reasoning: Some(false),
+            release_date: None,
+            recommended_role: None,
+            pricing: None,
+        };
+
+        let merged = merge_model_metadata(Some(live_partial), Some(curated.clone())).unwrap();
+        assert_eq!(merged.context_window, Some(32_768));
+        assert_eq!(merged.tool_call, Some(true));
+        assert_eq!(merged.max_output, Some(8_192));
+
+        // Primary explicit values take precedence over fallback values.
+        let live_explicit = ModelInfo {
+            context_window: Some(16_384),
+            tool_call: Some(false),
+            ..curated.clone()
+        };
+        let merged_primary = merge_model_metadata(Some(live_explicit), Some(curated)).unwrap();
+        assert_eq!(merged_primary.context_window, Some(16_384));
+        assert_eq!(merged_primary.tool_call, Some(false));
+    }
 }
