@@ -318,11 +318,23 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                     scout_model,
                     scorer_model,
                 } => {
+                    let scout_thinking = cfg
+                        .provider
+                        .resolved_thinking_level()
+                        .map(|t| format!(" [thinking: {t}]"))
+                        .unwrap_or_default();
+                    let scorer_thinking = cfg
+                        .provider
+                        .resolved_scorer_thinking_level()
+                        .map(|t| format!(" [thinking: {t}]"))
+                        .unwrap_or_default();
                     eprintln!(
-                        "   Provider: {} (scout: {}, skeptic: {})",
+                        "   Provider: {} (scout: {}{}, skeptic: {}{})",
                         provider.yellow(),
                         scout_model,
-                        scorer_model.dimmed()
+                        scout_thinking.dimmed(),
+                        scorer_model.dimmed(),
+                        scorer_thinking.dimmed()
                     );
                 }
                 ProgressEvent::IssuesFetched { count } => {

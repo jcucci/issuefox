@@ -8,7 +8,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use issuefox_core::ci::{
     CiCreationParams, ScanReport, post_pr_comment, render_markdown, run_ci_creation,
 };
-use issuefox_core::config::{Config, ProviderConfig, ProviderKind};
+use issuefox_core::config::{Config, ProviderConfig, ProviderKind, ThinkingLevel};
 use issuefox_core::git::ScopeSelection;
 use issuefox_core::llm::TokenUsage;
 use issuefox_core::pipeline::{ProgressEvent, ScanPipelineOptions, run_scan_pipeline};
@@ -646,4 +646,133 @@ async fn sticky_pr_comment_create_then_update_in_ci_mode() {
         .expect("should update comment");
     assert_eq!(comment_v2.id, 9001);
     assert!(comment_v2.updated);
+}
+
+#[tokio::test]
+async fn pipeline_passes_distinct_thinking_levels_to_scout_and_skeptic_on_gemini() {
+    use wiremock::matchers::body_partial_json;
+
+    let dir = tempdir().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.email", "dev@example.com"]);
+    git(dir.path(), &["config", "user.name", "Dev"]);
+
+    std::fs::write(dir.path().join("app.rs"), "pub fn run() {}\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "init"]);
+
+    std::fs::write(
+        dir.path().join("app.rs"),
+        "pub fn run() { let _ = \"x\".parse::<u32>().unwrap(); }\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "add unwrap"]);
+
+    let gemini_server = MockServer::start().await;
+
+    // Keep background pricing catalog fetches isolated to localhost during tests.
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&gemini_server)
+        .await;
+
+    // Stage 1 (Scout): gemini-4-neon with thinkingLevel = HIGH and scaled maxOutputTokens
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-4-neon:generateContent"))
+        .and(body_partial_json(json!({
+            "generationConfig": {
+                "maxOutputTokens": 20480,
+                "thinkingConfig": { "thinkingLevel": "HIGH" }
+            }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": serde_json::to_string(&json!({
+                            "candidates": [{
+                                "id": "c1",
+                                "title": "Avoid unwrap in run()",
+                                "category": "bugs",
+                                "summary": "run() panics via unwrap().",
+                                "why_it_matters": "Avoid unexpected panics.",
+                                "evidence": ["app.rs:1 (run)"],
+                                "acceptance_criteria": ["Propagate parse error"],
+                                "related_issue": null
+                            }]
+                        })).unwrap()
+                    }]
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&gemini_server)
+        .await;
+
+    // Stage 2 (Skeptic): gemini-4-hydrogen with thinkingLevel = LOW and scaled maxOutputTokens
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-4-hydrogen:generateContent"))
+        .and(body_partial_json(json!({
+            "generationConfig": {
+                "maxOutputTokens": 7168,
+                "thinkingConfig": { "thinkingLevel": "LOW" }
+            }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": serde_json::to_string(&json!({
+                            "ratings": [{
+                                "candidate_id": "c1",
+                                "keep": true,
+                                "human_value": 8,
+                                "ai_readiness": 9,
+                                "duplicate_of": null,
+                                "witty_rationale": "Unwrap is a ticking clock.",
+                                "critique_notes": "Clean bug fix."
+                            }]
+                        })).unwrap()
+                    }]
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&gemini_server)
+        .await;
+
+    let config = Config {
+        provider: ProviderConfig {
+            kind: ProviderKind::Antigravity,
+            model: Some("gemini-4-neon".into()),
+            scorer_model: Some("gemini-4-hydrogen".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            scorer_thinking_level: Some(ThinkingLevel::Low),
+            base_url: Some(gemini_server.uri()),
+            api_key_env: Some("CARGO_PKG_NAME".into()),
+            supports_tools: false,
+            timeout_secs: 30,
+            catalog_url: format!("{}/api.json", gemini_server.uri()),
+            ..ProviderConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let out = run_scan_pipeline(
+        &ScanPipelineOptions {
+            repo_root: dir.path(),
+            config: &config,
+            scope: ScopeSelection::Range("HEAD~1..HEAD".into()),
+            fetch_existing_issues: false,
+            tracker: None,
+        },
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(out.suggestions.len(), 1);
+    assert_eq!(out.suggestions[0].title, "Avoid unwrap in run()");
 }

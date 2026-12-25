@@ -7,6 +7,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::config::ThinkingLevel;
 use crate::llm::{
     CompletionRequest, CompletionResponse, LlmProvider, Role, TokenUsage, ToolCall, send_with_retry,
 };
@@ -18,7 +19,7 @@ pub struct AnthropicProvider {
 
 #[derive(Debug, Deserialize)]
 struct AnthropicResponse {
-    content: Vec<AnthropicBlock>,
+    content: Vec<Value>,
     #[serde(default)]
     usage: Option<AnthropicUsage>,
 }
@@ -29,21 +30,6 @@ struct AnthropicUsage {
     input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type")]
-enum AnthropicBlock {
-    #[serde(rename = "text")]
-    Text { text: String },
-    #[serde(rename = "tool_use")]
-    ToolUse {
-        id: String,
-        name: String,
-        input: Value,
-    },
-    #[serde(other)]
-    Other,
 }
 
 impl AnthropicProvider {
@@ -68,13 +54,8 @@ impl AnthropicProvider {
             base_url: base_url.into().trim_end_matches('/').to_string(),
         })
     }
-}
 
-#[async_trait]
-impl LlmProvider for AnthropicProvider {
-    async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse> {
-        let url = format!("{}/v1/messages", self.base_url);
-
+    pub(crate) fn build_payload(&self, req: &CompletionRequest) -> Value {
         let mut system_parts = Vec::new();
         let mut encoded_messages: Vec<Value> = Vec::new();
 
@@ -87,6 +68,9 @@ impl LlmProvider for AnthropicProvider {
                 })),
                 Role::Assistant => {
                     let mut blocks = Vec::new();
+                    // Anthropic requires thinking / redacted_thinking blocks to precede text and
+                    // tool_use blocks verbatim when continuing a tool-calling turn.
+                    blocks.extend(msg.thinking_blocks.iter().cloned());
                     if !msg.content.is_empty() {
                         blocks.push(json!({ "type": "text", "text": msg.content }));
                     }
@@ -128,9 +112,23 @@ impl LlmProvider for AnthropicProvider {
         let mut payload = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
-            "temperature": req.temperature,
             "messages": encoded_messages,
         });
+
+        match req.thinking_level {
+            None => {
+                payload["temperature"] = json!(req.temperature);
+            }
+            Some(ThinkingLevel::Off) => {
+                payload["temperature"] = json!(req.temperature);
+                payload["thinking"] = json!({ "type": "disabled" });
+            }
+            Some(level @ (ThinkingLevel::Low | ThinkingLevel::Medium | ThinkingLevel::High)) => {
+                // Anthropic rejects non-default temperature when adaptive thinking is enabled.
+                payload["thinking"] = json!({ "type": "adaptive" });
+                payload["output_config"] = json!({ "effort": level.as_str() });
+            }
+        }
 
         if !system_parts.is_empty() {
             payload["system"] = Value::String(system_parts.join("\n\n"));
@@ -151,6 +149,16 @@ impl LlmProvider for AnthropicProvider {
             payload["tools"] = Value::Array(tools);
         }
 
+        payload
+    }
+}
+
+#[async_trait]
+impl LlmProvider for AnthropicProvider {
+    async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse> {
+        let url = format!("{}/v1/messages", self.base_url);
+        let payload = self.build_payload(req);
+
         let resp = send_with_retry(self.name(), || self.client.post(&url).json(&payload))
             .await
             .context("Anthropic HTTP request failed")?;
@@ -168,17 +176,32 @@ impl LlmProvider for AnthropicProvider {
 
         let mut text_parts = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut thinking_blocks = Vec::new();
         for block in parsed.content {
-            match block {
-                AnthropicBlock::Text { text } => text_parts.push(text),
-                AnthropicBlock::ToolUse { id, name, input } => {
-                    tool_calls.push(ToolCall {
-                        id,
-                        name,
-                        arguments: input,
-                    });
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        text_parts.push(text.to_string());
+                    }
                 }
-                AnthropicBlock::Other => {}
+                Some("tool_use") => {
+                    if let (Some(id), Some(name)) = (
+                        block.get("id").and_then(Value::as_str),
+                        block.get("name").and_then(Value::as_str),
+                    ) {
+                        let arguments = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        tool_calls.push(ToolCall {
+                            id: id.to_string(),
+                            name: name.to_string(),
+                            arguments,
+                            thought_signature: None,
+                        });
+                    }
+                }
+                Some("thinking" | "redacted_thinking") => {
+                    thinking_blocks.push(block);
+                }
+                _ => {}
             }
         }
 
@@ -196,6 +219,7 @@ impl LlmProvider for AnthropicProvider {
         Ok(CompletionResponse {
             content: text_parts.join("\n"),
             tool_calls,
+            thinking_blocks,
             usage,
         })
     }
@@ -241,6 +265,7 @@ mod tests {
                 temperature: 0.1,
                 max_tokens: 1024,
                 json_mode: false,
+                thinking_level: None,
             })
             .await
             .unwrap();
@@ -293,6 +318,7 @@ mod tests {
                 temperature: 0.1,
                 max_tokens: 256,
                 json_mode: false,
+                thinking_level: None,
             })
             .await
             .unwrap();
@@ -305,5 +331,119 @@ mod tests {
                 output_tokens: 40,
             })
         );
+    }
+
+    #[test]
+    fn serializes_thinking_and_effort_for_all_levels() {
+        let provider =
+            AnthropicProvider::new("https://example.test", "test-key".into(), 30).unwrap();
+        let make_req = |thinking_level| CompletionRequest {
+            model: "claude-sonnet-5-6".into(),
+            messages: vec![Message::user("inspect")],
+            tools: vec![],
+            temperature: 0.2,
+            max_tokens: 4096,
+            json_mode: false,
+            thinking_level,
+        };
+
+        let unset = provider.build_payload(&make_req(None));
+        assert!(unset.get("thinking").is_none());
+        assert!(unset.get("output_config").is_none());
+        assert!(unset.get("temperature").is_some());
+
+        let off = provider.build_payload(&make_req(Some(ThinkingLevel::Off)));
+        assert_eq!(off["thinking"], json!({ "type": "disabled" }));
+        assert!(off.get("output_config").is_none());
+        assert!(off.get("temperature").is_some());
+
+        for (level, expected) in [
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+        ] {
+            let payload = provider.build_payload(&make_req(Some(level)));
+            assert_eq!(payload["thinking"], json!({ "type": "adaptive" }));
+            assert_eq!(payload["output_config"], json!({ "effort": expected }));
+            assert!(
+                payload.get("temperature").is_none(),
+                "temperature must be omitted when Anthropic adaptive thinking is active"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_adaptive_thinking_effort_on_wire_and_ignores_thinking_blocks() {
+        use wiremock::matchers::body_partial_json;
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(body_partial_json(json!({
+                "thinking": { "type": "adaptive" },
+                "output_config": { "effort": "high" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [
+                    { "type": "thinking", "thinking": "deep reasoning...", "signature": "sig_abc123" },
+                    { "type": "redacted_thinking", "data": "opaque_blob" },
+                    { "type": "text", "text": "{\"candidates\": []}" }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = AnthropicProvider::new(server.uri(), "test-key".into(), 30).unwrap();
+        let resp = provider
+            .complete(&CompletionRequest {
+                model: "claude-sonnet-5-6".into(),
+                messages: vec![Message::user("scout")],
+                tools: vec![],
+                temperature: 0.25,
+                max_tokens: 4096,
+                json_mode: true,
+                thinking_level: Some(ThinkingLevel::High),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content, "{\"candidates\": []}");
+        assert_eq!(resp.thinking_blocks.len(), 2);
+        assert_eq!(resp.thinking_blocks[0]["signature"], "sig_abc123");
+        assert_eq!(resp.thinking_blocks[1]["type"], "redacted_thinking");
+
+        // Verify thinking blocks are echoed verbatim before tool_use on follow-up turns.
+        let follow_up_msg = Message::assistant(
+            "Checking file...",
+            vec![ToolCall {
+                id: "tu_1".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": "src/lib.rs" }),
+                thought_signature: None,
+            }],
+        )
+        .with_thinking_blocks(resp.thinking_blocks);
+
+        let next_payload = provider.build_payload(&CompletionRequest {
+            model: "claude-sonnet-5-6".into(),
+            messages: vec![
+                Message::user("scout"),
+                follow_up_msg,
+                Message::tool_result("tu_1", "read_file", "fn main() {}"),
+            ],
+            tools: vec![],
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: false,
+            thinking_level: Some(ThinkingLevel::High),
+        });
+        let assistant_blocks = next_payload["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert_eq!(assistant_blocks[0]["signature"], "sig_abc123");
+        assert_eq!(assistant_blocks[1]["type"], "redacted_thinking");
+        assert_eq!(assistant_blocks[2]["type"], "text");
+        assert_eq!(assistant_blocks[3]["type"], "tool_use");
     }
 }

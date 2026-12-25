@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use issuefox_core::config::{ProviderKind, ScanOverrides};
+use issuefox_core::config::{ProviderKind, ScanOverrides, ThinkingLevel};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -64,6 +64,25 @@ impl From<CliProvider> for ProviderKind {
             CliProvider::Ollama => ProviderKind::Ollama,
             CliProvider::Lmstudio => ProviderKind::Lmstudio,
             CliProvider::OpenaiCompat => ProviderKind::OpenaiCompat,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliThinkingLevel {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl From<CliThinkingLevel> for ThinkingLevel {
+    fn from(value: CliThinkingLevel) -> Self {
+        match value {
+            CliThinkingLevel::Off => ThinkingLevel::Off,
+            CliThinkingLevel::Low => ThinkingLevel::Low,
+            CliThinkingLevel::Medium => ThinkingLevel::Medium,
+            CliThinkingLevel::High => ThinkingLevel::High,
         }
     }
 }
@@ -180,6 +199,14 @@ pub struct ScanArgs {
     #[arg(long)]
     pub scorer_model: Option<String>,
 
+    /// Thinking/reasoning effort level (applied to Stage 1 Scout, and Stage 2 unless --scorer-thinking is set)
+    #[arg(long, value_enum)]
+    pub thinking: Option<CliThinkingLevel>,
+
+    /// Override thinking/reasoning effort level for Stage 2 (Skeptic/Scorer)
+    #[arg(long, value_enum)]
+    pub scorer_thinking: Option<CliThinkingLevel>,
+
     /// Dynamically resolve the latest model from models.dev (or live local server)
     #[arg(long)]
     pub latest: bool,
@@ -212,6 +239,8 @@ impl ScanArgs {
             base_url: self.base_url.clone(),
             model: self.model.clone(),
             scorer_model: self.scorer_model.clone(),
+            thinking_level: self.thinking.map(Into::into),
+            scorer_thinking_level: self.scorer_thinking.map(Into::into),
             max_turns: self.max_turns,
             no_tools: self.no_tools,
             timeout_secs: self.timeout_secs,
@@ -315,5 +344,29 @@ mod tests {
         );
         assert!(resolve_pr_comment_from(None, Some("0")).is_err());
         assert!(resolve_pr_comment_from(None, Some("not-a-number")).is_err());
+    }
+
+    #[test]
+    fn parses_thinking_and_scorer_thinking_flags() {
+        let parsed = Cli::try_parse_from([
+            "issuefox",
+            "scan",
+            "--thinking",
+            "high",
+            "--scorer-thinking",
+            "low",
+        ])
+        .expect("should parse thinking flags");
+        let Commands::Scan(scan) = parsed.command else {
+            panic!("expected scan subcommand");
+        };
+        assert_eq!(scan.thinking, Some(CliThinkingLevel::High));
+        assert_eq!(scan.scorer_thinking, Some(CliThinkingLevel::Low));
+
+        let ov = scan.to_overrides();
+        assert_eq!(ov.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(ov.scorer_thinking_level, Some(ThinkingLevel::Low));
+
+        assert!(Cli::try_parse_from(["issuefox", "scan", "--thinking", "invalid"]).is_err());
     }
 }
