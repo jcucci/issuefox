@@ -94,8 +94,11 @@ issuefox scan \
   --range "$BASE_SHA..$HEAD_SHA" \
   --min-human-score 8 \
   --max-create 3 \
+  --pr-comment "$PR_NUMBER" \
   --format md >> "$GITHUB_STEP_SUMMARY"
 ```
+
+Pass `--pr-comment <NUMBER>` (or set `ISSUEFOX_PR_NUMBER`) to post—and update in place via a hidden `<!-- issuefox:pr-comment -->` marker—a collapsible summary comment directly on the pull request so reviewers can inspect mid-tier suggestions without auto-creating issues for every finding.
 
 See [`.github/workflows/issuefox.yml`](.github/workflows/issuefox.yml) for a ready-to-use GitHub Actions workflow, and [`docs/PRD.md`](docs/PRD.md) for the full v1 specification.
 

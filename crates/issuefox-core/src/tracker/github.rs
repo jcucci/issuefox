@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::scoring::extract_fingerprint_marker;
 use crate::tracker::{
     CreatedIssue, ExistingIssue, FetchIssuesOptions, IssueTracker, NewIssueRequest,
+    PR_COMMENT_MARKER, PrComment,
 };
+
+const MAX_PR_COMMENT_PAGES: usize = 20;
 
 pub struct GitHubTracker {
     client: Client,
@@ -49,6 +52,23 @@ struct GhCreatedIssueResponse {
     number: u64,
     html_url: String,
     title: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhIssueComment {
+    id: u64,
+    body: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct GhCommentPayload<'a> {
+    body: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhCommentResponse {
+    id: u64,
+    html_url: String,
 }
 
 impl GitHubTracker {
@@ -177,6 +197,52 @@ impl GitHubTracker {
         Ok(collected)
     }
 
+    async fn find_sticky_pr_comment_ids(&self, pr_number: u64) -> Result<Vec<u64>> {
+        let mut matches = Vec::new();
+
+        for page in 1..=MAX_PR_COMMENT_PAGES {
+            let url = format!(
+                "{}/repos/{}/issues/{}/comments?per_page=100&page={}",
+                self.api_base_url, self.repo_slug, pr_number, page
+            );
+
+            let resp = self.send_with_retry(|| self.client.get(&url)).await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                anyhow::bail!(
+                    "GitHub API returned {} when listing comments for {}#{}: {}",
+                    status,
+                    self.repo_slug,
+                    pr_number,
+                    text
+                );
+            }
+
+            let items: Vec<GhIssueComment> = resp
+                .json()
+                .await
+                .context("Failed to parse GitHub PR comments JSON")?;
+            let page_len = items.len();
+
+            for item in items {
+                if item
+                    .body
+                    .as_deref()
+                    .is_some_and(|b| b.trim_start().starts_with(PR_COMMENT_MARKER))
+                {
+                    matches.push(item.id);
+                }
+            }
+
+            if page_len < 100 {
+                break;
+            }
+        }
+
+        Ok(matches)
+    }
+
     async fn send_with_retry<F>(&self, build_req: F) -> Result<reqwest::Response>
     where
         F: Fn() -> reqwest::RequestBuilder,
@@ -258,12 +324,90 @@ impl IssueTracker for GitHubTracker {
             title: created.title,
         })
     }
+
+    async fn upsert_pr_comment(&self, pr_number: u64, body: &str) -> Result<PrComment> {
+        let final_body = if body.trim_start().starts_with(PR_COMMENT_MARKER) {
+            body.to_string()
+        } else {
+            format!("{PR_COMMENT_MARKER}\n{body}")
+        };
+
+        let existing_ids = self.find_sticky_pr_comment_ids(pr_number).await?;
+        let payload = GhCommentPayload { body: &final_body };
+
+        // Try newest matching comment first; if an existing comment cannot be edited (403, e.g.
+        // authored by another user), skip it and try earlier candidates before falling back to POST.
+        for comment_id in existing_ids.into_iter().rev() {
+            let url = format!(
+                "{}/repos/{}/issues/comments/{}",
+                self.api_base_url, self.repo_slug, comment_id
+            );
+            let resp = self
+                .send_with_retry(|| self.client.patch(&url).json(&payload))
+                .await?;
+            let status = resp.status();
+            if status == StatusCode::FORBIDDEN {
+                continue;
+            }
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                anyhow::bail!(
+                    "GitHub API returned {} when updating PR comment on {}#{}: {}",
+                    status,
+                    self.repo_slug,
+                    pr_number,
+                    text
+                );
+            }
+
+            let comment: GhCommentResponse = resp
+                .json()
+                .await
+                .context("Failed to parse GitHub PR comment JSON")?;
+
+            return Ok(PrComment {
+                id: comment.id,
+                html_url: comment.html_url,
+                updated: true,
+            });
+        }
+
+        let url = format!(
+            "{}/repos/{}/issues/{}/comments",
+            self.api_base_url, self.repo_slug, pr_number
+        );
+        let resp = self
+            .send_with_retry(|| self.client.post(&url).json(&payload))
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "GitHub API returned {} when creating PR comment on {}#{}: {}",
+                status,
+                self.repo_slug,
+                pr_number,
+                text
+            );
+        }
+
+        let comment: GhCommentResponse = resp
+            .json()
+            .await
+            .context("Failed to parse GitHub PR comment JSON")?;
+
+        Ok(PrComment {
+            id: comment.id,
+            html_url: comment.html_url,
+            updated: false,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{body_string_contains, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
@@ -359,5 +503,191 @@ mod tests {
 
         assert_eq!(created.number, 42);
         assert_eq!(created.html_url, "https://github.com/octo/demo/issues/42");
+    }
+
+    #[tokio::test]
+    async fn upserts_sticky_pr_comment_create_then_update() {
+        let server = MockServer::start().await;
+
+        // First scan: PR has only an unrelated reviewer comment -> creates sticky comment.
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues/7/comments"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 100,
+                    "body": "LGTM! Just one small nit."
+                }
+            ])))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/octo/demo/issues/7/comments"))
+            .and(body_string_contains(PR_COMMENT_MARKER))
+            .and(body_string_contains("Initial summary"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 200,
+                "html_url": "https://github.com/octo/demo/pull/7#issuecomment-200"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Second scan (force-push): PR now has the sticky comment -> updates in place via PATCH.
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues/7/comments"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 100,
+                    "body": "LGTM! Just one small nit."
+                },
+                {
+                    "id": 200,
+                    "body": format!("{PR_COMMENT_MARKER}\nInitial summary")
+                }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/octo/demo/issues/comments/200"))
+            .and(body_string_contains(PR_COMMENT_MARKER))
+            .and(body_string_contains("Updated summary"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 200,
+                "html_url": "https://github.com/octo/demo/pull/7#issuecomment-200"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+
+        let created = tracker
+            .upsert_pr_comment(7, &format!("{PR_COMMENT_MARKER}\nInitial summary"))
+            .await
+            .unwrap();
+        assert_eq!(created.id, 200);
+        assert!(!created.updated);
+        assert_eq!(
+            created.html_url,
+            "https://github.com/octo/demo/pull/7#issuecomment-200"
+        );
+
+        let updated = tracker
+            .upsert_pr_comment(7, &format!("{PR_COMMENT_MARKER}\nUpdated summary"))
+            .await
+            .unwrap();
+        assert_eq!(updated.id, 200);
+        assert!(updated.updated);
+        assert_eq!(
+            updated.html_url,
+            "https://github.com/octo/demo/pull/7#issuecomment-200"
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_pr_comment_prepends_marker_when_missing_and_paginates() {
+        let server = MockServer::start().await;
+
+        // Page 1: 100 unrelated comments -> triggers page 2 fetch.
+        let page1: Vec<serde_json::Value> = (1..=100)
+            .map(|i| serde_json::json!({ "id": i, "body": format!("Comment {i}") }))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues/9/comments"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page1))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Page 2: contains the sticky comment (marker at start of body).
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues/9/comments"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 505,
+                    "body": format!("{PR_COMMENT_MARKER}\nOld header")
+                }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Calling upsert_pr_comment without the marker should automatically include it.
+        Mock::given(method("PATCH"))
+            .and(path("/repos/octo/demo/issues/comments/505"))
+            .and(body_string_contains(PR_COMMENT_MARKER))
+            .and(body_string_contains("Plain body"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 505,
+                "html_url": "https://github.com/octo/demo/pull/9#issuecomment-505"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let comment = tracker.upsert_pr_comment(9, "Plain body").await.unwrap();
+        assert_eq!(comment.id, 505);
+        assert!(comment.updated);
+    }
+
+    #[tokio::test]
+    async fn upsert_pr_comment_ignores_mid_body_marker_and_falls_back_on_403() {
+        let server = MockServer::start().await;
+
+        // Comment 10 mentions the marker mid-body (must be ignored).
+        // Comment 11 starts with the marker but belongs to another user (PATCH returns 403).
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues/12/comments"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 10,
+                    "body": format!("Quoting marker `{PR_COMMENT_MARKER}` in discussion")
+                },
+                {
+                    "id": 11,
+                    "body": format!("{PR_COMMENT_MARKER}\nSpoofed by another user")
+                }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/octo/demo/issues/comments/11"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Falls back to creating a fresh sticky comment.
+        Mock::given(method("POST"))
+            .and(path("/repos/octo/demo/issues/12/comments"))
+            .and(body_string_contains(PR_COMMENT_MARKER))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 99,
+                "html_url": "https://github.com/octo/demo/pull/12#issuecomment-99"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let comment = tracker
+            .upsert_pr_comment(12, &format!("{PR_COMMENT_MARKER}\nFresh summary"))
+            .await
+            .unwrap();
+        assert_eq!(comment.id, 99);
+        assert!(!comment.updated);
     }
 }

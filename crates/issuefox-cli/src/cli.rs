@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use issuefox_core::config::{ProviderKind, ScanOverrides};
 
@@ -147,6 +148,14 @@ pub struct ScanArgs {
     #[arg(long)]
     pub max_create: Option<usize>,
 
+    /// Post or update a sticky summary comment on the given pull request number [env: ISSUEFOX_PR_NUMBER]
+    #[arg(
+        long,
+        value_name = "NUMBER",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub pr_comment: Option<u64>,
+
     /// Never create issues; preview what would be created
     #[arg(long)]
     pub dry_run: bool,
@@ -217,6 +226,37 @@ impl ScanArgs {
             repo_slug: self.repo_slug.clone(),
         }
     }
+
+    pub fn resolved_pr_comment(&self) -> Result<Option<u64>> {
+        let env_val = std::env::var("ISSUEFOX_PR_NUMBER").ok();
+        resolve_pr_comment_from(self.pr_comment, env_val.as_deref())
+    }
+}
+
+fn resolve_pr_comment_from(cli_value: Option<u64>, env_value: Option<&str>) -> Result<Option<u64>> {
+    if let Some(pr) = cli_value {
+        return Ok(Some(pr));
+    }
+
+    let Some(raw) = env_value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let parsed: u64 = trimmed.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid ISSUEFOX_PR_NUMBER '{}': expected a positive pull request number",
+            raw
+        )
+    })?;
+    if parsed == 0 {
+        anyhow::bail!("Invalid ISSUEFOX_PR_NUMBER '0': pull request number must be >= 1");
+    }
+
+    Ok(Some(parsed))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -240,4 +280,40 @@ pub enum DismissalsAction {
     Clear,
     /// Remove a specific dismissed fingerprint by ID or prefix
     Remove { id: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pr_comment_flag_and_env_fallback() {
+        // Explicit CLI flag parses cleanly.
+        let parsed = Cli::try_parse_from(["issuefox", "scan", "--ci", "--pr-comment", "42"])
+            .expect("should parse --pr-comment 42");
+        let Commands::Scan(scan) = parsed.command else {
+            panic!("expected scan subcommand");
+        };
+        assert_eq!(scan.pr_comment, Some(42));
+
+        // Zero and empty CLI values are rejected as invalid PR numbers.
+        assert!(Cli::try_parse_from(["issuefox", "scan", "--pr-comment", "0"]).is_err());
+        assert!(Cli::try_parse_from(["issuefox", "scan", "--pr-comment", ""]).is_err());
+
+        // Environment variable fallback handles set, empty/whitespace, invalid, and CLI override.
+        assert_eq!(resolve_pr_comment_from(None, None).unwrap(), None);
+        assert_eq!(resolve_pr_comment_from(None, Some("")).unwrap(), None);
+        assert_eq!(resolve_pr_comment_from(None, Some("   ")).unwrap(), None);
+        assert_eq!(resolve_pr_comment_from(None, Some("77")).unwrap(), Some(77));
+        assert_eq!(
+            resolve_pr_comment_from(Some(88), Some("77")).unwrap(),
+            Some(88)
+        );
+        assert_eq!(
+            resolve_pr_comment_from(Some(88), Some("invalid")).unwrap(),
+            Some(88)
+        );
+        assert!(resolve_pr_comment_from(None, Some("0")).is_err());
+        assert!(resolve_pr_comment_from(None, Some("not-a-number")).is_err());
+    }
 }

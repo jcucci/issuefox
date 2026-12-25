@@ -37,8 +37,18 @@ pub struct CreatedIssue {
     pub title: String,
 }
 
+pub const PR_COMMENT_MARKER: &str = "<!-- issuefox:pr-comment -->";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrComment {
+    pub id: u64,
+    pub html_url: String,
+    pub updated: bool,
+}
+
 #[async_trait]
 pub trait IssueTracker: Send + Sync {
     async fn fetch_issues(&self, opts: &FetchIssuesOptions) -> Result<Vec<ExistingIssue>>;
     async fn create_issue(&self, req: &NewIssueRequest) -> Result<CreatedIssue>;
+    async fn upsert_pr_comment(&self, pr_number: u64, body: &str) -> Result<PrComment>;
 }
