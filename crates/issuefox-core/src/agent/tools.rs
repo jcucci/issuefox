@@ -105,6 +105,21 @@ impl<'a> RepoToolbox<'a> {
         Ok(canonical)
     }
 
+    fn parse_line_param(args: &Value, name: &str) -> Result<Option<usize>, String> {
+        let Some(val) = args.get(name) else {
+            return Ok(None);
+        };
+        if val.is_null() {
+            return Ok(None);
+        }
+        if let Some(n) = val.as_u64() {
+            return Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)));
+        }
+        Err(format!(
+            "Invalid line range: '{name}' must be a non-negative integer, got {val}"
+        ))
+    }
+
     fn read_file(&self, args: &Value) -> String {
         let Some(rel) = args.get("path").and_then(Value::as_str) else {
             return "Missing required parameter: path".into();
@@ -125,17 +140,24 @@ impl<'a> RepoToolbox<'a> {
             return format!("'{rel}' appears to be a binary file");
         }
 
-        let start = args
-            .get("start_line")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .max(1) as usize;
-        let end = args
-            .get("end_line")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(start + 120)
-            .min(start + 200);
+        let start = match Self::parse_line_param(args, "start_line") {
+            Ok(v) => v.unwrap_or(1).max(1),
+            Err(e) => return e,
+        };
+        let requested_end = match Self::parse_line_param(args, "end_line") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if let Some(end) = requested_end
+            && end < start
+        {
+            return format!(
+                "Invalid line range for '{rel}': end_line ({end}) must be >= start_line ({start})"
+            );
+        }
+        let end = requested_end
+            .unwrap_or_else(|| start.saturating_add(120))
+            .min(start.saturating_add(200));
 
         let text = redact_secrets(&String::from_utf8_lossy(&bytes));
         let lines: Vec<&str> = text.lines().collect();
@@ -152,7 +174,7 @@ impl<'a> RepoToolbox<'a> {
             lines.len()
         );
         for (idx, line) in lines[start - 1..slice_end].iter().enumerate() {
-            out.push_str(&format!("{:>4} | {line}\n", start + idx));
+            out.push_str(&format!("{:>4} | {line}\n", start.saturating_add(idx)));
         }
         truncate_str(&out, 12_000)
     }
@@ -228,7 +250,7 @@ impl<'a> RepoToolbox<'a> {
             .get("max_entries")
             .and_then(Value::as_u64)
             .unwrap_or(80)
-            .min(200) as usize;
+            .clamp(1, 200) as usize;
 
         let mut files = Vec::new();
         for entry in WalkBuilder::new(&base).hidden(true).build().flatten() {
@@ -289,6 +311,20 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    fn sample_issue(number: u64) -> ExistingIssue {
+        ExistingIssue {
+            number,
+            title: format!("Sample issue #{number}"),
+            body: "Detailed issue description.".into(),
+            state: "open".into(),
+            state_reason: None,
+            labels: vec!["bug".into(), "security".into()],
+            html_url: format!("https://github.com/acme/demo/issues/{number}"),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            fingerprint: None,
+        }
+    }
+
     #[test]
     fn blocks_path_traversal_and_secret_files() {
         let dir = tempdir().unwrap();
@@ -304,5 +340,255 @@ mod tests {
 
         let ok_res = toolbox.execute("read_file", &json!({ "path": "lib.rs" }));
         assert!(ok_res.contains("pub fn hello"));
+    }
+
+    #[test]
+    fn read_file_handles_line_range_edge_cases_without_panicking() {
+        let dir = tempdir().unwrap();
+        let content: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(dir.path().join("sample.txt"), content).unwrap();
+
+        let toolbox = RepoToolbox::new(dir.path(), &[]);
+
+        // Inverted range returns a clean error instead of panicking
+        let inverted = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": 20, "end_line": 5 }),
+        );
+        assert!(inverted.contains("Invalid line range"));
+
+        // Zero start_line clamps to 1
+        let zero_start = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": 0, "end_line": 2 }),
+        );
+        assert!(zero_start.contains("(lines 1-2 of 30)"));
+        assert!(zero_start.contains("1 | line 1"));
+        assert!(zero_start.contains("2 | line 2"));
+
+        // Zero end_line is rejected cleanly (since effective start_line is >= 1)
+        let zero_end = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": 1, "end_line": 0 }),
+        );
+        assert!(zero_end.contains("Invalid line range"));
+
+        let both_zero = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": 0, "end_line": 0 }),
+        );
+        assert!(both_zero.contains("Invalid line range"));
+
+        // Extreme u64::MAX values never overflow or panic
+        let max_start = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": u64::MAX }),
+        );
+        assert!(max_start.contains("out of range"));
+
+        let max_both = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": u64::MAX, "end_line": u64::MAX }),
+        );
+        assert!(max_both.contains("out of range"));
+
+        let max_start_low_end = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": u64::MAX, "end_line": 10 }),
+        );
+        assert!(max_start_low_end.contains("Invalid line range"));
+
+        let max_end = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": 25, "end_line": u64::MAX }),
+        );
+        assert!(max_end.contains("(lines 25-30 of 30)"));
+        assert!(max_end.contains("25 | line 25"));
+        assert!(max_end.contains("30 | line 30"));
+
+        // Negative or non-integer line parameters return a clean error; explicit null uses defaults
+        let neg_end = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": 1, "end_line": -5 }),
+        );
+        assert!(neg_end.contains("Invalid line range"));
+
+        let neg_start = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": -1 }),
+        );
+        assert!(neg_start.contains("Invalid line range"));
+
+        let null_bounds = toolbox.execute(
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": null, "end_line": null }),
+        );
+        assert!(null_bounds.contains("(lines 1-30 of 30)"));
+
+        // Missing path parameter and directory target
+        let missing = toolbox.execute("read_file", &json!({}));
+        assert!(missing.contains("Missing required parameter: path"));
+
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        let not_file = toolbox.execute("read_file", &json!({ "path": "subdir" }));
+        assert!(not_file.contains("is not a regular file"));
+    }
+
+    #[test]
+    fn read_file_detects_binary_files_and_redacts_secrets() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"ELF\x00\x01\x02binary").unwrap();
+        std::fs::write(
+            dir.path().join("config.txt"),
+            "\
+AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig12345
+gh=ghp_1234567890abcdefghij123456
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn
+",
+        )
+        .unwrap();
+
+        let toolbox = RepoToolbox::new(dir.path(), &[]);
+
+        let bin_res = toolbox.execute("read_file", &json!({ "path": "bin.dat" }));
+        assert!(bin_res.contains("binary file"));
+
+        let cfg_res = toolbox.execute("read_file", &json!({ "path": "config.txt" }));
+        assert!(cfg_res.contains("AWS_SECRET_ACCESS_KEY=[REDACTED_SECRET]"));
+        assert!(cfg_res.contains("Authorization: Bearer [REDACTED_BEARER_TOKEN]"));
+        assert!(cfg_res.contains("[REDACTED_GITHUB_TOKEN]"));
+        assert!(cfg_res.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(!cfg_res.contains("wJalrXUtnFEMI"));
+        assert!(!cfg_res.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!cfg_res.contains("ghp_1234567890"));
+        assert!(!cfg_res.contains("MIIEowIBAAKCAQEA"));
+    }
+
+    #[test]
+    fn search_code_finds_matches_skips_secrets_and_binaries_and_redacts_output() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/auth.rs"),
+            "pub fn check() {}\nconst AWS_SECRET_ACCESS_KEY: &str = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "Check Auth flow in src/auth.rs\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "CHECK_SECRET=supersecretvalue123\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("blob.bin"), b"check\x00secret").unwrap();
+
+        let toolbox = RepoToolbox::new(dir.path(), &[]);
+
+        // Case-insensitive match across repo, skipping .env and binary files
+        let res = toolbox.execute("search_code", &json!({ "query": "CHECK" }));
+        assert!(res.contains("src/auth.rs:1: pub fn check() {}"));
+        assert!(res.contains("README.md:1: Check Auth flow"));
+        assert!(!res.contains(".env"));
+        assert!(!res.contains("blob.bin"));
+
+        // Scoped search in subdirectory redacts matched secret values
+        let secret_res = toolbox.execute(
+            "search_code",
+            &json!({ "query": "aws_secret_access_key", "path": "src" }),
+        );
+        assert!(secret_res.contains("src/auth.rs:2:"));
+        assert!(secret_res.contains("[REDACTED_SECRET]"));
+        assert!(!secret_res.contains("wJalrXUtnFEMI"));
+
+        // Empty, missing, no-match, and path traversal cases
+        assert!(
+            toolbox
+                .execute("search_code", &json!({ "query": "   " }))
+                .contains("must not be empty")
+        );
+        assert!(
+            toolbox
+                .execute("search_code", &json!({}))
+                .contains("Missing required parameter: query")
+        );
+        assert!(
+            toolbox
+                .execute("search_code", &json!({ "query": "definitely_not_present" }))
+                .contains("No matches found")
+        );
+        let escape = toolbox.execute("search_code", &json!({ "query": "root", "path": "../etc" }));
+        assert!(escape.contains("Access denied") || escape.contains("Cannot access"));
+    }
+
+    #[test]
+    fn list_files_lists_sorted_non_secret_files_and_respects_limits() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/nested")).unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/nested/c.rs"), "").unwrap();
+        std::fs::write(dir.path().join(".env"), "API_KEY=secret").unwrap();
+        std::fs::write(dir.path().join("server.pem"), "key").unwrap();
+
+        let toolbox = RepoToolbox::new(dir.path(), &[]);
+
+        let all = toolbox.execute("list_files", &json!({}));
+        let lines: Vec<&str> = all.lines().collect();
+        assert_eq!(lines, vec!["src/a.rs", "src/b.rs", "src/nested/c.rs"]);
+
+        let sub = toolbox.execute("list_files", &json!({ "path": "src/nested" }));
+        assert_eq!(sub, "src/nested/c.rs");
+
+        let limited = toolbox.execute("list_files", &json!({ "max_entries": 2 }));
+        assert_eq!(limited.lines().count(), 2);
+
+        let zero_limit = toolbox.execute("list_files", &json!({ "max_entries": 0 }));
+        assert_eq!(zero_limit.lines().count(), 1);
+
+        let escape = toolbox.execute("list_files", &json!({ "path": "../" }));
+        assert!(escape.contains("Access denied") || escape.contains("Cannot access"));
+
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        let empty = toolbox.execute("list_files", &json!({ "path": "empty" }));
+        assert_eq!(empty, "No files found.");
+    }
+
+    #[test]
+    fn get_issue_formats_existing_issues_and_handles_missing_cases() {
+        let dir = tempdir().unwrap();
+        let mut closed_issue = sample_issue(42);
+        closed_issue.state = "closed".into();
+        closed_issue.state_reason = Some("not_planned".into());
+        closed_issue.labels.clear();
+        closed_issue.body = "x".repeat(5_000);
+
+        let issues = vec![sample_issue(7), closed_issue];
+        let toolbox = RepoToolbox::new(dir.path(), &issues);
+
+        let open_res = toolbox.execute("get_issue", &json!({ "number": 7 }));
+        assert!(open_res.contains("Issue #7: Sample issue #7"));
+        assert!(open_res.contains("State: open\n"));
+        assert!(open_res.contains("Labels: bug, security"));
+        assert!(open_res.contains("Detailed issue description."));
+
+        let closed_res = toolbox.execute("get_issue", &json!({ "number": 42 }));
+        assert!(closed_res.contains("Issue #42: Sample issue #42"));
+        assert!(closed_res.contains("State: closed (not_planned)"));
+        assert!(closed_res.contains("Labels: none"));
+        assert!(closed_res.contains("[truncated]"));
+
+        let missing_num = toolbox.execute("get_issue", &json!({ "number": 999 }));
+        assert!(missing_num.contains("Issue #999 was not found"));
+
+        let missing_param = toolbox.execute("get_issue", &json!({}));
+        assert!(missing_param.contains("Missing required parameter: number"));
+
+        let unknown_tool = toolbox.execute("drop_table", &json!({}));
+        assert_eq!(unknown_tool, "Unknown tool: drop_table");
     }
 }

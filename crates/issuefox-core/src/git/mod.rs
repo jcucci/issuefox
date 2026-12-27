@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -621,6 +622,10 @@ pub fn redact_secrets(input: &str) -> String {
                 "[REDACTED_PRIVATE_KEY]",
             ),
             (
+                Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(\r?\n(?:diff --git |@@ |\.\.\. \[truncated\])|\z)").unwrap(),
+                "[REDACTED_PRIVATE_KEY]${1}",
+            ),
+            (
                 Regex::new(r"\bsk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9_-]{20,}\b").unwrap(),
                 "[REDACTED_API_KEY]",
             ),
@@ -655,11 +660,303 @@ pub fn redact_secrets(input: &str) -> String {
         ]
     });
 
-    let mut out = input.to_string();
+    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
+    let bearer_re = BEARER_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b((?:authorization["']?[ \t]*[:=][ \t]*["']?)?bearer[ \t]+)([A-Za-z0-9._~+/-]{3,}[A-Za-z0-9_~+/-]=*)"#,
+        )
+        .unwrap()
+    });
+
+    static KV_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+    let kv_re = KV_SECRET_RE.get_or_init(|| {
+        Regex::new(
+            r#"\b([A-Za-z_][A-Za-z0-9_-]*)(?:([ \t]*:[ \t]*[A-Za-z0-9_&<>:\[\].?]+[ \t]*=[ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)')|(["']?[ \t]*(?::=|=|:)[ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"'`&:=><#,;][^\s"'`&,;]*)([,;])?))"#,
+        )
+        .unwrap()
+    });
+
+    let mut out = Cow::Borrowed(input);
     for (re, replacement) in patterns {
-        out = re.replace_all(&out, *replacement).into_owned();
+        if let Cow::Owned(updated) = re.replace_all(&out, *replacement) {
+            out = Cow::Owned(updated);
+        }
     }
-    out
+
+    if let Cow::Owned(updated) = bearer_re.replace_all(&out, |caps: &regex::Captures<'_>| {
+        let prefix = &caps[1];
+        let token = &caps[2];
+        let has_auth_header = prefix.to_ascii_lowercase().starts_with("authorization");
+        if token.len() >= 6 && (has_auth_header || looks_like_bearer_token(token)) {
+            format!("{prefix}[REDACTED_BEARER_TOKEN]")
+        } else {
+            caps[0].to_string()
+        }
+    }) {
+        out = Cow::Owned(updated);
+    }
+
+    if let Cow::Owned(updated) = kv_re.replace_all(&out, |caps: &regex::Captures<'_>| {
+        let key = &caps[1];
+        if !is_secret_key(key) {
+            return caps[0].to_string();
+        }
+        // Typed assignment branch: `key: Type = "value"` / `key: Type = 'value'`
+        if let Some(sep) = caps.get(2) {
+            if let Some(val) = caps.get(3) {
+                if is_redactable_secret_value(key, val.as_str(), true, false) {
+                    return format!("{key}{}\"[REDACTED_SECRET]\"", sep.as_str());
+                }
+            } else if let Some(val) = caps.get(4)
+                && is_redactable_secret_value(key, val.as_str(), true, false)
+            {
+                return format!("{key}{}'[REDACTED_SECRET]'", sep.as_str());
+            }
+            return caps[0].to_string();
+        }
+        // Standard assignment branch: `key=value`, `key: value`, `key := value`
+        let sep = &caps[5];
+        if let Some(val) = caps.get(6) {
+            if is_redactable_secret_value(key, val.as_str(), true, false) {
+                return format!("{key}{sep}\"[REDACTED_SECRET]\"");
+            }
+        } else if let Some(val) = caps.get(7) {
+            if is_redactable_secret_value(key, val.as_str(), true, false) {
+                return format!("{key}{sep}'[REDACTED_SECRET]'");
+            }
+        } else if let Some(val) = caps.get(8) {
+            let trailing = caps.get(9).map(|m| m.as_str()).unwrap_or("");
+            if is_redactable_secret_value(key, val.as_str(), false, !trailing.is_empty()) {
+                return format!("{key}{sep}[REDACTED_SECRET]{trailing}");
+            }
+        }
+        caps[0].to_string()
+    }) {
+        out = Cow::Owned(updated);
+    }
+
+    out.into_owned()
+}
+
+fn looks_like_bearer_token(token: &str) -> bool {
+    if token.len() >= 16 {
+        return true;
+    }
+    let has_non_alpha = token.bytes().any(|b| !b.is_ascii_alphabetic());
+    let has_internal_upper = token.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+        && token.bytes().any(|b| b.is_ascii_lowercase());
+    has_non_alpha || has_internal_upper
+}
+
+fn split_key_segments(key: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = key.chars().collect();
+
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch == '_' || ch == '-' {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if !current.is_empty() && ch.is_ascii_uppercase() {
+            let prev = chars[idx - 1];
+            let next_is_lower = chars
+                .get(idx + 1)
+                .is_some_and(|next| next.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_is_lower)
+            {
+                segments.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn is_secret_key(key: &str) -> bool {
+    if !contains_ascii_ci(key, b"secret")
+        && !contains_ascii_ci(key, b"token")
+        && !contains_ascii_ci(key, b"key")
+        && !contains_ascii_ci(key, b"pass")
+    {
+        return false;
+    }
+
+    let segments = split_key_segments(key);
+    let Some(last) = segments.last().map(String::as_str) else {
+        return false;
+    };
+
+    if matches!(
+        last,
+        "env"
+            | "url"
+            | "uri"
+            | "path"
+            | "file"
+            | "dir"
+            | "header"
+            | "prefix"
+            | "suffix"
+            | "usage"
+            | "count"
+            | "limit"
+            | "budget"
+            | "len"
+            | "length"
+            | "timeout"
+            | "ttl"
+            | "at"
+            | "ms"
+            | "secs"
+            | "seconds"
+            | "days"
+            | "enabled"
+            | "disabled"
+            | "required"
+            | "optional"
+            | "valid"
+            | "expired"
+            | "type"
+            | "kind"
+            | "format"
+            | "scheme"
+            | "name"
+            | "field"
+            | "param"
+            | "label"
+            | "placeholder"
+            | "example"
+            | "pattern"
+            | "regex"
+            | "mode"
+            | "source"
+    ) {
+        return false;
+    }
+
+    let has_direct_segment = segments.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "secret" | "token" | "apikey" | "password" | "passwd"
+        )
+    });
+    let has_api_key_pair = segments.windows(2).any(|w| w[0] == "api" && w[1] == "key");
+
+    has_direct_segment || has_api_key_pair
+}
+
+fn is_redactable_secret_value(
+    key: &str,
+    value: &str,
+    quoted: bool,
+    has_trailing_delim: bool,
+) -> bool {
+    let trimmed = value.trim();
+    if trimmed.len() < 4 {
+        return false;
+    }
+    if trimmed.contains("[REDACTED_") {
+        return false;
+    }
+    if trimmed.starts_with('$')
+        || trimmed.starts_with("{{")
+        || (trimmed.starts_with('<') && trimmed.ends_with('>'))
+        || trimmed.contains("{}")
+    {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case(key) {
+        return false;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "true"
+            | "false"
+            | "null"
+            | "none"
+            | "nil"
+            | "undefined"
+            | "nan"
+            | "string"
+            | "str"
+            | "bool"
+            | "boolean"
+            | "int"
+            | "integer"
+            | "number"
+            | "float"
+            | "object"
+            | "any"
+            | "unknown"
+            | "void"
+            | "never"
+            | "bytes"
+            | "usize"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "f32"
+            | "f64"
+    ) {
+        return false;
+    }
+
+    if !quoted {
+        if lower == "bearer"
+            || trimmed.contains(['(', ')', '[', ']', '{', '}', '<', '>', ';'])
+            || trimmed.contains("::")
+            || trimmed.contains("=>")
+            || trimmed.contains("->")
+        {
+            return false;
+        }
+        // In code statements/struct literals like `let api_key = resolved_key;` or
+        // `Config { api_key: resolved_key, }`, skip short plain-identifier values.
+        if has_trailing_delim
+            && trimmed.len() < 20
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b == b'_')
+        {
+            return false;
+        }
+        if trimmed.starts_with(['&', '*', '!', '%'])
+            || [
+                "self.", "this.", "cfg.", "config.", "env.", "process.", "os.", "req.", "params.",
+                "args.", "std.", "crate.",
+            ]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 pub fn truncate_str(s: &str, max_bytes: usize) -> String {
@@ -784,6 +1081,175 @@ mod tests {
         assert!(!clean.contains("sk-proj-"));
         assert!(!clean.contains("glpat-"));
         assert!(!clean.contains("lin_api_"));
+    }
+
+    #[test]
+    fn redacts_aws_secret_and_generic_credential_assignments() {
+        let sample = "\
+AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+export STRIPE_SECRET=\"rk_live_1234567890abcdef\"
+MY_API_KEY = 'super-secret-api-key-value'
+DB_PASSWORD=hunter2supersecret # inline comment
+DB_PASSWORD=p@ss#word1234
+\"client_secret\": \"shh_client_secret_9876\"
+X-API-Key: header-secret-key-value
+API_KEY: part1=part2secret
+AUTH_TOKEN=tok_abcdef1234567890
+const AWS_SECRET_ACCESS_KEY: &str = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\";
+const apiKey: string = \"ts_secret_value_12345\";
+Server=db.prod;User=sa;Password=MyProdPass123!;Encrypt=True
+token=abc123def456, user=alice
++API_TOKEN=diff_added_token_value";
+
+        let clean = redact_secrets(sample);
+
+        assert!(clean.contains("AWS_SECRET_ACCESS_KEY=[REDACTED_SECRET]"));
+        assert!(clean.contains("export STRIPE_SECRET=\"[REDACTED_SECRET]\""));
+        assert!(clean.contains("MY_API_KEY = '[REDACTED_SECRET]'"));
+        assert!(clean.contains("DB_PASSWORD=[REDACTED_SECRET] # inline comment"));
+        assert!(clean.contains("DB_PASSWORD=[REDACTED_SECRET]\n"));
+        assert!(clean.contains("\"client_secret\": \"[REDACTED_SECRET]\""));
+        assert!(clean.contains("X-API-Key: [REDACTED_SECRET]"));
+        assert!(clean.contains("API_KEY: [REDACTED_SECRET]"));
+        assert!(clean.contains("AUTH_TOKEN=[REDACTED_SECRET]"));
+        assert!(clean.contains("const AWS_SECRET_ACCESS_KEY: &str = \"[REDACTED_SECRET]\";"));
+        assert!(clean.contains("const apiKey: string = \"[REDACTED_SECRET]\";"));
+        assert!(clean.contains("Server=db.prod;User=sa;Password=[REDACTED_SECRET];Encrypt=True"));
+        assert!(clean.contains("token=[REDACTED_SECRET], user=alice"));
+        assert!(clean.contains("+API_TOKEN=[REDACTED_SECRET]"));
+
+        for leaked in [
+            "wJalrXUtnFEMI",
+            "rk_live_1234567890abcdef",
+            "super-secret-api-key-value",
+            "hunter2supersecret",
+            "p@ss",
+            "word1234",
+            "shh_client_secret_9876",
+            "header-secret-key-value",
+            "part1=",
+            "part2secret",
+            "tok_abcdef1234567890",
+            "ts_secret_value_12345",
+            "MyProdPass123!",
+            "abc123def456",
+            "diff_added_token_value",
+        ] {
+            assert!(
+                !clean.contains(leaked),
+                "expected '{leaked}' to be redacted in:\n{clean}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_bearer_credentials_without_mangling_prose_or_templates() {
+        let sample = "\
+Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTYifQ.sig12345
+\"Authorization\": \"Bearer opaque-secret-token-9876\"
+authorization: bearer shortsecret
+Authorization: Bearer YWJjMTIz==
+Authorization: Bearer YWJj==
+standalone=Bearer my_opaque_token_12345
+AUTH_TOKEN: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature
+Authorization: Bearer ghp_1234567890abcdefghij123456
+format!(\"Bearer {}\", key.trim())
+// OAuth tokens include \"Bearer <token>\" (no Bearer prefix otherwise)
+// Bearer credentials are sent in the header";
+
+        let clean = redact_secrets(sample);
+
+        assert!(clean.contains("Authorization: Bearer [REDACTED_BEARER_TOKEN]"));
+        assert!(clean.contains("\"Authorization\": \"Bearer [REDACTED_BEARER_TOKEN]\""));
+        assert!(clean.contains("authorization: bearer [REDACTED_BEARER_TOKEN]"));
+        assert!(clean.contains("Authorization: Bearer [REDACTED_BEARER_TOKEN]\nAuthorization: Bearer [REDACTED_BEARER_TOKEN]\n"));
+        assert!(!clean.contains("[REDACTED_BEARER_TOKEN]="));
+        assert!(clean.contains("standalone=Bearer [REDACTED_BEARER_TOKEN]"));
+        assert!(clean.contains("AUTH_TOKEN: Bearer [REDACTED_BEARER_TOKEN]"));
+        assert!(clean.contains("Authorization: Bearer [REDACTED_GITHUB_TOKEN]"));
+        assert!(clean.contains("format!(\"Bearer {}\", key.trim())"));
+        assert!(clean.contains("Bearer <token>"));
+        assert!(clean.contains("no Bearer prefix otherwise"));
+        assert!(clean.contains("Bearer credentials are sent"));
+
+        for leaked in [
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "opaque-secret-token-9876",
+            "shortsecret",
+            "YWJjMTIz",
+            "YWJj==",
+            "my_opaque_token_12345",
+            "payload.signature",
+        ] {
+            assert!(
+                !clean.contains(leaked),
+                "expected '{leaked}' to be redacted in:\n{clean}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_complete_and_truncated_pem_private_key_blocks() {
+        let full_pem = "\
+header_line = 1
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M
+bPxRfiCYEXAMPLEKEYDATA1234567890abcdef
+-----END RSA PRIVATE KEY-----
+footer_line = 2";
+
+        let clean_full = redact_secrets(full_pem);
+        assert!(clean_full.contains("header_line = 1"));
+        assert!(clean_full.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(clean_full.contains("footer_line = 2"));
+        assert!(!clean_full.contains("MIIEowIBAAKCAQEA"));
+
+        // Truncated by truncate_str before the END marker
+        let truncated_pem = truncate_str(full_pem, 90);
+        assert!(!truncated_pem.contains("-----END RSA PRIVATE KEY-----"));
+        let clean_truncated = redact_secrets(&truncated_pem);
+        assert!(clean_truncated.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(clean_truncated.contains("... [truncated]"));
+        assert!(!clean_truncated.contains("MIIEowIBAAKCAQEA"));
+
+        // Truncated PEM inside a unified diff followed by another file section
+        let diff_with_truncated_pem = "\
+diff --git a/key.txt b/key.txt
+@@ -1,3 +1,3 @@
++-----BEGIN EC PRIVATE KEY-----
++MHcCAQEEIPsecretBase64LineOne
++MHcCAQEEIPsecretBase64LineTwo
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -10,2 +10,3 @@
++pub fn safe_code() {}";
+
+        let clean_diff = redact_secrets(diff_with_truncated_pem);
+        assert!(clean_diff.contains("+[REDACTED_PRIVATE_KEY]"));
+        assert!(!clean_diff.contains("MHcCAQEEIPsecret"));
+        assert!(clean_diff.contains("diff --git a/src/lib.rs b/src/lib.rs"));
+        assert!(clean_diff.contains("+pub fn safe_code() {}"));
+    }
+
+    #[test]
+    fn preserves_non_secret_code_and_config_lines() {
+        let code = "\
+let api_key = cfg.resolve_api_key().ok().flatten();
+let api_key = resolved_key;
+pub api_key: Option<String>,
+pub password: String,
+max_tokens: 4096,
+inputTokenLimit: 1048576,
+api_key_env: Some(\"OPENAI_API_KEY\".into()),
+API_KEY=$OPENAI_API_KEY
+DB_PASSWORD=${DB_PASSWORD}
+SECRET_TOKEN=<your-token-here>
+password = \"\"
+secret = false
+token = None
+Config { api_key: resolved_key, timeout: 30 }";
+
+        let clean = redact_secrets(code);
+        assert_eq!(clean, code);
     }
 
     #[test]
