@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use reqwest::Client;
+use reqwest::header::HeaderValue;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -11,6 +12,7 @@ use tracing::{debug, warn};
 use crate::config::{
     DEFAULT_CATALOG_URL, ProviderConfig, ProviderKind, WireProtocol, user_cache_dir,
 };
+use crate::git::truncate_str;
 use crate::llm::TokenUsage;
 
 const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -429,49 +431,62 @@ pub async fn list_models_live(cfg: &ProviderConfig) -> Result<CatalogListing> {
             let url = format!("{base}/models");
             let mut req = client.get(&url);
             if let Some(key) = api_key {
-                req = req.bearer_auth(key);
+                req = req.bearer_auth(key.trim());
             }
             let resp = req
                 .send()
                 .await
                 .with_context(|| format!("Failed to query live models at {url}"))?;
             if !resp.status().is_success() {
-                anyhow::bail!("GET {url} returned {}", resp.status());
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("{}", format_live_models_http_error(&url, status, &body));
             }
             let body: Value = resp.json().await?;
             parse_openai_models_list(&body, cfg.kind)
         }
         WireProtocol::Anthropic => {
             let url = format!("{base}/v1/models");
-            let key = api_key
-                .ok_or_else(|| anyhow::anyhow!("ANTHROPIC_API_KEY is required to query {url}"))?;
+            let key_env = cfg.resolved_api_key_env();
+            let key =
+                api_key.ok_or_else(|| anyhow::anyhow!("{key_env} is required to query {url}"))?;
+            let mut key_header =
+                HeaderValue::from_str(key.trim()).context("Invalid Anthropic API key")?;
+            key_header.set_sensitive(true);
             let resp = client
                 .get(&url)
-                .header("x-api-key", key)
+                .header("x-api-key", key_header)
                 .header("anthropic-version", "2023-06-01")
                 .send()
                 .await
                 .with_context(|| format!("Failed to query live models at {url}"))?;
             if !resp.status().is_success() {
-                anyhow::bail!("GET {url} returned {}", resp.status());
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("{}", format_live_models_http_error(&url, status, &body));
             }
             let body: Value = resp.json().await?;
             parse_openai_models_list(&body, cfg.kind)
         }
         WireProtocol::Gemini => {
+            let key_env = cfg.resolved_api_key_env();
             let key = api_key.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "GEMINI_API_KEY is required to query live Gemini/Antigravity models"
-                )
+                anyhow::anyhow!("{key_env} is required to query live Gemini/Antigravity models")
             })?;
-            let url = format!("{base}/v1beta/models?key={key}");
+            let url = format!("{base}/v1beta/models");
+            let mut key_header =
+                HeaderValue::from_str(key.trim()).context("Invalid Gemini API key")?;
+            key_header.set_sensitive(true);
             let resp = client
                 .get(&url)
+                .header("x-goog-api-key", key_header)
                 .send()
                 .await
-                .context("Failed to query live Gemini models endpoint")?;
+                .with_context(|| format!("Failed to query live Gemini models at {url}"))?;
             if !resp.status().is_success() {
-                anyhow::bail!("Gemini list models returned {}", resp.status());
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("{}", format_live_models_http_error(&url, status, &body));
             }
             let body: Value = resp.json().await?;
             parse_gemini_models_list(&body, cfg.kind)
@@ -483,6 +498,45 @@ pub async fn list_models_live(cfg: &ProviderConfig) -> Result<CatalogListing> {
         provider: cfg.kind,
         models,
     })
+}
+
+fn format_live_models_http_error(url: &str, status: StatusCode, body: &str) -> String {
+    let detail = extract_api_error_detail(body);
+    if detail.is_empty() {
+        format!("GET {url} returned {status}")
+    } else {
+        format!("GET {url} returned {status}: {detail}")
+    }
+}
+
+fn extract_api_error_detail(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(json) = serde_json::from_str::<Value>(trimmed)
+        && let Some(err) = json.get("error")
+    {
+        let code_or_status = err
+            .get("status")
+            .or_else(|| err.get("type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (code_or_status, message) {
+            (Some(status), Some(msg)) => return truncate_str(&format!("{status}: {msg}"), 400),
+            (None, Some(msg)) => return truncate_str(msg, 400),
+            (Some(status), None) => return truncate_str(status, 400),
+            (None, None) => {}
+        }
+    }
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_str(&collapsed, 400)
 }
 
 /// Resolves `(scout_model, scorer_model)` — dynamically from `models.dev` or live local server if requested.
@@ -1111,6 +1165,79 @@ mod tests {
         assert_eq!(live.source, CatalogSource::ProviderLive);
         assert_eq!(live.models.len(), 2);
         assert_eq!(live.models[0].id, "gemma4:26b");
+    }
+
+    #[tokio::test]
+    async fn lists_live_gemini_models_with_header_auth_and_includes_api_error_details() {
+        use wiremock::matchers::header;
+
+        let server = MockServer::start().await;
+        let expected_key = env!("CARGO_PKG_NAME");
+
+        Mock::given(method("GET"))
+            .and(path("/v1beta/models"))
+            .and(header("x-goog-api-key", expected_key))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "models": [
+                    {
+                        "name": "models/gemini-4-neon",
+                        "displayName": "Gemini 4 Neon",
+                        "inputTokenLimit": 1048576,
+                        "outputTokenLimit": 65536
+                    }
+                ]
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = ProviderConfig {
+            kind: ProviderKind::Antigravity,
+            base_url: Some(server.uri()),
+            api_key_env: Some("CARGO_PKG_NAME".into()),
+            ..ProviderConfig::default()
+        };
+
+        let live = list_models_live(&cfg).await.unwrap();
+        assert_eq!(live.source, CatalogSource::ProviderLive);
+        assert_eq!(live.models.len(), 1);
+        assert_eq!(live.models[0].id, "gemini-4-neon");
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert!(
+            received[0].url.query().is_none(),
+            "unexpected query string on Gemini live models URL: {:?}",
+            received[0].url.query()
+        );
+
+        // Verify 4xx JSON error details are surfaced in the returned error.
+        let err_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1beta/models"))
+            .and(header("x-goog-api-key", expected_key))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": {
+                    "code": 403,
+                    "message": "API key not valid. Please pass a valid API key.",
+                    "status": "PERMISSION_DENIED"
+                }
+            })))
+            .expect(1)
+            .mount(&err_server)
+            .await;
+
+        let err_cfg = ProviderConfig {
+            kind: ProviderKind::Gemini,
+            base_url: Some(err_server.uri()),
+            api_key_env: Some("CARGO_PKG_NAME".into()),
+            ..ProviderConfig::default()
+        };
+        let err = list_models_live(&err_cfg).await.unwrap_err().to_string();
+        assert!(err.contains("403"), "{err}");
+        assert!(err.contains("PERMISSION_DENIED"), "{err}");
+        assert!(err.contains("API key not valid"), "{err}");
     }
 
     #[test]

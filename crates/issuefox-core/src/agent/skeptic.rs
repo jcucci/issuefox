@@ -54,8 +54,13 @@ pub async fn run_skeptic(
 
     let json_str = extract_json_payload(&resp.content);
     let parsed: SkepticOutput = serde_json::from_str(json_str).with_context(|| {
+        let finish_note = resp
+            .finish_reason
+            .as_deref()
+            .map(|r| format!(" (finish_reason: {r})"))
+            .unwrap_or_default();
         format!(
-            "Stage 2 (Skeptic) returned invalid JSON. Raw output snippet: {}",
+            "Stage 2 (Skeptic) returned invalid JSON{finish_note}. Raw output snippet: {}",
             truncate_str(&resp.content, 500)
         )
     })?;

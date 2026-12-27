@@ -170,6 +170,7 @@ pub struct CompletionResponse {
     pub tool_calls: Vec<ToolCall>,
     pub thinking_blocks: Vec<Value>,
     pub usage: Option<TokenUsage>,
+    pub finish_reason: Option<String>,
 }
 
 pub(crate) fn retry_delay(

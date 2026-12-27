@@ -21,6 +21,8 @@ pub struct AnthropicProvider {
 struct AnthropicResponse {
     content: Vec<Value>,
     #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
     usage: Option<AnthropicUsage>,
 }
 
@@ -221,6 +223,7 @@ impl LlmProvider for AnthropicProvider {
             tool_calls,
             thinking_blocks,
             usage,
+            finish_reason: parsed.stop_reason,
         })
     }
 
