@@ -3,10 +3,22 @@ name: IssueFox Follow-Up Scout
 on:
   pull_request:
     types: [closed]
+  workflow_dispatch:
+    inputs:
+      range:
+        description: 'Git commit range to scan (default: HEAD~1..HEAD)'
+        required: false
+        default: 'HEAD~1..HEAD'
+        type: string
+      dry_run:
+        description: 'Preview findings without creating GitHub issues'
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   issuefox:
-    if: github.event.pull_request.merged == true
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -146,14 +158,26 @@ jobs:
           cp target/release/issuefox "${workdir}/issuefox"
           echo "${workdir}" >> "${GITHUB_PATH}"
 
-      - name: Scout merged PR for follow-up issues
+      - name: Scout changes for follow-up issues
         if: steps.auth.outputs.configured == 'true'
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_RANGE: ${{ inputs.range }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          issuefox scan \
-            --ci \
-            --provider antigravity \
-            --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" \
-            --format md >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            scan_range="${INPUT_RANGE:-HEAD~1..HEAD}"
+          else
+            scan_range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          fi
+          scan_args=(scan --ci --provider antigravity --range "${scan_range}" --format md)
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_DRY_RUN}" = "true" ]; then
+            scan_args+=(--dry-run)
+          fi
+          issuefox "${scan_args[@]}" >> "$GITHUB_STEP_SUMMARY"
