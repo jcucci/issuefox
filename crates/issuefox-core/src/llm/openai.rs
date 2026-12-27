@@ -48,6 +48,8 @@ struct ChatUsage {
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
     message: ChatMessageResponse,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -319,6 +321,7 @@ impl LlmProvider for OpenAiCompatProvider {
             tool_calls,
             thinking_blocks: Vec::new(),
             usage,
+            finish_reason: choice.finish_reason,
         })
     }
 

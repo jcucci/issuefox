@@ -685,6 +685,10 @@ async fn pipeline_passes_distinct_thinking_levels_to_scout_and_skeptic_on_gemini
     // Stage 1 (Scout): gemini-4-neon with thinkingLevel = HIGH and scaled maxOutputTokens
     Mock::given(method("POST"))
         .and(path("/v1beta/models/gemini-4-neon:generateContent"))
+        .and(wiremock::matchers::header(
+            "x-goog-api-key",
+            env!("CARGO_PKG_NAME"),
+        ))
         .and(body_partial_json(json!({
             "generationConfig": {
                 "maxOutputTokens": 20480,
@@ -718,6 +722,10 @@ async fn pipeline_passes_distinct_thinking_levels_to_scout_and_skeptic_on_gemini
     // Stage 2 (Skeptic): gemini-4-hydrogen with thinkingLevel = LOW and scaled maxOutputTokens
     Mock::given(method("POST"))
         .and(path("/v1beta/models/gemini-4-hydrogen:generateContent"))
+        .and(wiremock::matchers::header(
+            "x-goog-api-key",
+            env!("CARGO_PKG_NAME"),
+        ))
         .and(body_partial_json(json!({
             "generationConfig": {
                 "maxOutputTokens": 7168,
@@ -779,6 +787,93 @@ async fn pipeline_passes_distinct_thinking_levels_to_scout_and_skeptic_on_gemini
 
     assert_eq!(out.suggestions.len(), 1);
     assert_eq!(out.suggestions[0].title, "Avoid unwrap in run()");
+}
+
+#[tokio::test]
+async fn pipeline_applies_default_gemini_headroom_and_reports_truncated_finish_reason() {
+    use wiremock::matchers::{body_partial_json, header};
+
+    let dir = tempdir().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.email", "dev@example.com"]);
+    git(dir.path(), &["config", "user.name", "Dev"]);
+
+    std::fs::write(dir.path().join("app.rs"), "pub fn run() {}\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "init"]);
+
+    std::fs::write(
+        dir.path().join("app.rs"),
+        "pub fn run() { let _ = \"x\".parse::<u32>().unwrap(); }\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "add unwrap"]);
+
+    let gemini_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&gemini_server)
+        .await;
+
+    // Default thinking_level = None on gemini-4-neon must still grant reasoning headroom (20480)
+    // and surface finish_reason when JSON is truncated.
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-4-neon:generateContent"))
+        .and(header("x-goog-api-key", env!("CARGO_PKG_NAME")))
+        .and(body_partial_json(json!({
+            "generationConfig": {
+                "maxOutputTokens": 20480
+            }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "text": "{\"candidates\": [{\"id\": \"c1\"" }]
+                },
+                "finishReason": "MAX_TOKENS"
+            }]
+        })))
+        .expect(1)
+        .mount(&gemini_server)
+        .await;
+
+    let config = Config {
+        provider: ProviderConfig {
+            kind: ProviderKind::Antigravity,
+            thinking_level: None,
+            scorer_thinking_level: None,
+            base_url: Some(gemini_server.uri()),
+            api_key_env: Some("CARGO_PKG_NAME".into()),
+            supports_tools: false,
+            timeout_secs: 30,
+            catalog_url: format!("{}/api.json", gemini_server.uri()),
+            ..ProviderConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let err = run_scan_pipeline(
+        &ScanPipelineOptions {
+            repo_root: dir.path(),
+            config: &config,
+            scope: ScopeSelection::Range("HEAD~1..HEAD".into()),
+            fetch_existing_issues: false,
+            tracker: None,
+        },
+        |_| {},
+    )
+    .await
+    .err()
+    .expect("truncated JSON should fail with finish_reason diagnostic");
+
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("finish_reason: MAX_TOKENS"),
+        "expected finish_reason in Scout JSON error, got: {msg}"
+    );
 }
 
 #[tokio::test]

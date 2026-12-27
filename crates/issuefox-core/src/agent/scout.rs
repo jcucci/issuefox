@@ -103,8 +103,13 @@ pub async fn run_scout(
 
         let json_str = extract_json_payload(&resp.content);
         let parsed: ScoutOutput = serde_json::from_str(json_str).with_context(|| {
+            let finish_note = resp
+                .finish_reason
+                .as_deref()
+                .map(|r| format!(" (finish_reason: {r})"))
+                .unwrap_or_default();
             format!(
-                "Stage 1 (Scout) returned invalid JSON. Raw output snippet: {}",
+                "Stage 1 (Scout) returned invalid JSON{finish_note}. Raw output snippet: {}",
                 truncate_str(&resp.content, 500)
             )
         })?;
