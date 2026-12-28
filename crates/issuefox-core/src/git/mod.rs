@@ -613,18 +613,88 @@ pub fn is_secret_path(path: &Path) -> bool {
         || matches!(ext.as_str(), "pem" | "key" | "p12" | "pfx" | "jks")
 }
 
+fn find_pem_marker(line: &str, begin: bool) -> Option<(usize, usize)> {
+    let marker = if begin { "-----BEGIN " } else { "-----END " };
+    let start = line.find(marker)?;
+    let label_start = start + marker.len();
+    let tail = &line[label_start..];
+    let label_end = tail.find("PRIVATE KEY-----")?;
+    let label = &tail[..label_end];
+    if !label
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' ')
+    {
+        return None;
+    }
+    Some((start, label_start + label_end + "PRIVATE KEY-----".len()))
+}
+
+fn split_line(line: &str) -> (&str, &str) {
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let content = body.strip_suffix('\r').unwrap_or(body);
+    (content, &line[content.len()..])
+}
+
+fn is_pem_body_line(line: &str) -> bool {
+    let body = line
+        .strip_prefix('+')
+        .or_else(|| line.strip_prefix('-'))
+        .or_else(|| line.strip_prefix(' '))
+        .unwrap_or(line);
+    if body.is_empty() || body.starts_with("Proc-Type:") || body.starts_with("DEK-Info:") {
+        return true;
+    }
+    body.len() >= 4
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+fn redact_pem_private_keys(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let lines: Vec<&str> = input.split_inclusive('\n').collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let (content, ending) = split_line(line);
+        let Some((start, _end)) = find_pem_marker(content, true) else {
+            out.push_str(line);
+            i += 1;
+            continue;
+        };
+
+        let mut j = i + 1;
+        let mut footer: Option<(&str, &str)> = None;
+        while j < lines.len() {
+            let (body_content, body_ending) = split_line(lines[j]);
+            if let Some((_footer_start, footer_end)) = find_pem_marker(body_content, false) {
+                footer = Some((&body_content[footer_end..], body_ending));
+                break;
+            }
+            if !is_pem_body_line(body_content) {
+                break;
+            }
+            j += 1;
+        }
+
+        out.push_str(&content[..start]);
+        out.push_str("[REDACTED_PRIVATE_KEY]");
+        if let Some((suffix, footer_ending)) = footer {
+            out.push_str(suffix);
+            out.push_str(footer_ending);
+            i = j + 1;
+        } else {
+            out.push_str(ending);
+            i = j;
+        }
+    }
+    out
+}
+
 pub fn redact_secrets(input: &str) -> String {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         vec![
-            (
-                Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
-                "[REDACTED_PRIVATE_KEY]",
-            ),
-            (
-                Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(\r?\n(?:diff --git |@@ |\.\.\. \[truncated\])|\z)").unwrap(),
-                "[REDACTED_PRIVATE_KEY]${1}",
-            ),
             (
                 Regex::new(r"\bsk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9_-]{20,}\b").unwrap(),
                 "[REDACTED_API_KEY]",
@@ -676,7 +746,7 @@ pub fn redact_secrets(input: &str) -> String {
         .unwrap()
     });
 
-    let mut out = Cow::Borrowed(input);
+    let mut out = Cow::Owned(redact_pem_private_keys(input));
     for (re, replacement) in patterns {
         if let Cow::Owned(updated) = re.replace_all(&out, *replacement) {
             out = Cow::Owned(updated);
@@ -1228,6 +1298,42 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(!clean_diff.contains("MHcCAQEEIPsecret"));
         assert!(clean_diff.contains("diff --git a/src/lib.rs b/src/lib.rs"));
         assert!(clean_diff.contains("+pub fn safe_code() {}"));
+    }
+
+    #[test]
+    fn redacts_unterminated_pem_blocks_without_swallowing_following_content() {
+        let diff = "\
+diff --git a/key.txt b/key.txt
+@@ -1,2 +1,3 @@
++-----BEGIN RSA PRIVATE KEY-----
++MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -10,2 +10,3 @@
++-----BEGIN EC PRIVATE KEY-----
++MHcCAQEEIPsecretBase64LineOne
++-----END EC PRIVATE KEY-----
++pub fn safe_code() {}";
+
+        let clean_diff = redact_secrets(diff);
+        assert_eq!(clean_diff.matches("[REDACTED_PRIVATE_KEY]").count(), 2);
+        assert!(clean_diff.contains("+[REDACTED_PRIVATE_KEY]"));
+        assert!(!clean_diff.contains("MIIEowIBAAKCAQEA"));
+        assert!(!clean_diff.contains("MHcCAQEEIPsecret"));
+        assert!(clean_diff.contains("diff --git a/src/lib.rs b/src/lib.rs"));
+        assert!(clean_diff.contains("@@ -10,2 +10,3 @@"));
+        assert!(clean_diff.contains("+pub fn safe_code() {}"));
+
+        let source = "\
+const KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn
+\";
+fn after_pem() -> bool { true }";
+
+        let clean_source = redact_secrets(source);
+        assert!(clean_source.contains("const KEY: &str = \"[REDACTED_PRIVATE_KEY]"));
+        assert!(clean_source.contains("\";"));
+        assert!(clean_source.contains("fn after_pem() -> bool { true }"));
+        assert!(!clean_source.contains("MIIEowIBAAKCAQEA"));
     }
 
     #[test]
