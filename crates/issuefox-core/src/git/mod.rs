@@ -613,84 +613,6 @@ pub fn is_secret_path(path: &Path) -> bool {
         || matches!(ext.as_str(), "pem" | "key" | "p12" | "pfx" | "jks")
 }
 
-fn find_pem_marker(line: &str, begin: bool) -> Option<(usize, usize)> {
-    let marker = if begin { "-----BEGIN " } else { "-----END " };
-    let start = line.find(marker)?;
-    let label_start = start + marker.len();
-    let tail = &line[label_start..];
-    let label_end = tail.find("PRIVATE KEY-----")?;
-    let label = &tail[..label_end];
-    if !label
-        .chars()
-        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' ')
-    {
-        return None;
-    }
-    Some((start, label_start + label_end + "PRIVATE KEY-----".len()))
-}
-
-fn split_line(line: &str) -> (&str, &str) {
-    let body = line.strip_suffix('\n').unwrap_or(line);
-    let content = body.strip_suffix('\r').unwrap_or(body);
-    (content, &line[content.len()..])
-}
-
-fn is_pem_body_line(line: &str) -> bool {
-    let body = line
-        .strip_prefix('+')
-        .or_else(|| line.strip_prefix('-'))
-        .or_else(|| line.strip_prefix(' '))
-        .unwrap_or(line);
-    if body.is_empty() || body.starts_with("Proc-Type:") || body.starts_with("DEK-Info:") {
-        return true;
-    }
-    body.len() >= 4
-        && body
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-}
-
-fn redact_pem_private_keys(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let lines: Vec<&str> = input.split_inclusive('\n').collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let (content, ending) = split_line(line);
-        let Some((start, _end)) = find_pem_marker(content, true) else {
-            out.push_str(line);
-            i += 1;
-            continue;
-        };
-
-        let mut j = i + 1;
-        let mut footer: Option<(&str, &str)> = None;
-        while j < lines.len() {
-            let (body_content, body_ending) = split_line(lines[j]);
-            if let Some((_footer_start, footer_end)) = find_pem_marker(body_content, false) {
-                footer = Some((&body_content[footer_end..], body_ending));
-                break;
-            }
-            if !is_pem_body_line(body_content) {
-                break;
-            }
-            j += 1;
-        }
-
-        out.push_str(&content[..start]);
-        out.push_str("[REDACTED_PRIVATE_KEY]");
-        if let Some((suffix, footer_ending)) = footer {
-            out.push_str(suffix);
-            out.push_str(footer_ending);
-            i = j + 1;
-        } else {
-            out.push_str(ending);
-            i = j;
-        }
-    }
-    out
-}
-
 pub fn redact_secrets(input: &str) -> String {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
@@ -746,7 +668,7 @@ pub fn redact_secrets(input: &str) -> String {
         .unwrap()
     });
 
-    let mut out = Cow::Owned(redact_pem_private_keys(input));
+    let mut out = redact_pem_private_keys(input);
     for (re, replacement) in patterns {
         if let Cow::Owned(updated) = re.replace_all(&out, *replacement) {
             out = Cow::Owned(updated);
@@ -806,6 +728,353 @@ pub fn redact_secrets(input: &str) -> String {
     }
 
     out.into_owned()
+}
+
+fn redact_pem_private_keys(input: &str) -> Cow<'_, str> {
+    static PEM_BEGIN_RE: OnceLock<Regex> = OnceLock::new();
+    let begin_re =
+        PEM_BEGIN_RE.get_or_init(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
+
+    let mut search_from = 0;
+    let mut out: Option<String> = None;
+
+    while let Some(m) = begin_re.find_at(input, search_from) {
+        let block_end = find_pem_private_key_end(input, m.start(), m.end());
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        buf.push_str(&input[search_from..m.start()]);
+        buf.push_str("[REDACTED_PRIVATE_KEY]");
+        search_from = block_end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[search_from..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+/// Finds the end byte offset of a PEM private-key block starting at `begin_start..begin_end`,
+/// consuming only valid PEM body lines (optional unified-diff prefix `[+ -]`, PEM metadata
+/// headers such as `Proc-Type:`/`DEK-Info:`, blank lines, and base64 lines) plus an immediately
+/// following `-----END [A-Z0-9 ]*PRIVATE KEY-----` footer if present.
+fn find_pem_private_key_end(input: &str, begin_start: usize, begin_end: usize) -> usize {
+    static PEM_END_RE: OnceLock<Regex> = OnceLock::new();
+    let pem_end_re =
+        PEM_END_RE.get_or_init(|| Regex::new(r"^-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
+
+    let line_start = input[..begin_start]
+        .rfind('\n')
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let line_prefix = &input[line_start..begin_start];
+    let allow_diff_prefix = line_prefix.starts_with(['+', '-'])
+        || (line_prefix.starts_with(' ') && is_in_unified_diff_hunk(input, line_start));
+
+    let rest = &input[begin_end..];
+    let (same_line_tail, next_line_rel) = match rest.find('\n') {
+        Some(nl) => (
+            rest[..nl].strip_suffix('\r').unwrap_or(&rest[..nl]),
+            Some(nl + 1),
+        ),
+        None => (rest, None),
+    };
+
+    // If non-whitespace text follows the BEGIN marker on the same line, only consume an inline
+    // or `\n`-escaped PEM block on that same line (never subsequent physical lines).
+    if !same_line_tail.trim_matches([' ', '\t']).is_empty() {
+        return find_escaped_newline_pem_end(same_line_tail, begin_end, pem_end_re)
+            .or_else(|| find_inline_pem_end(same_line_tail, begin_end, pem_end_re))
+            .unwrap_or(begin_end);
+    }
+
+    let Some(next_rel) = next_line_rel else {
+        return begin_end;
+    };
+
+    scan_multiline_pem_body(
+        input,
+        begin_end + next_rel,
+        begin_end,
+        allow_diff_prefix,
+        pem_end_re,
+    )
+}
+
+fn scan_multiline_pem_body(
+    input: &str,
+    mut pos: usize,
+    mut block_end: usize,
+    allow_diff_prefix: bool,
+    pem_end_re: &Regex,
+) -> usize {
+    let mut seen_body = false;
+
+    while pos < input.len() {
+        let (raw_line, line_content_end, next_pos) = split_next_line(input, pos);
+        let after_diff_offset = strip_optional_diff_prefix_len(raw_line, allow_diff_prefix);
+        let after_diff = &raw_line[after_diff_offset..];
+        let leading_ws = after_diff.len() - after_diff.trim_start_matches([' ', '\t']).len();
+        let body_start_in_raw = after_diff_offset + leading_ws;
+        let trimmed_start = &raw_line[body_start_in_raw..];
+
+        if let Some(end_match) = pem_end_re.find(trimmed_start) {
+            return pos + body_start_in_raw + end_match.end();
+        }
+
+        let trimmed = trimmed_start.trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            // Defer advancing block_end so trailing blank lines are never swallowed.
+            pos = next_pos;
+            continue;
+        }
+        if !seen_body && is_pem_metadata_header(trimmed) {
+            block_end = line_content_end;
+            pos = next_pos;
+            continue;
+        }
+        if is_pem_base64_line(trimmed) {
+            seen_body = true;
+            block_end = line_content_end;
+            pos = next_pos;
+            continue;
+        }
+        break;
+    }
+
+    block_end
+}
+
+fn split_next_line(input: &str, pos: usize) -> (&str, usize, usize) {
+    let rem = &input[pos..];
+    match rem.find('\n') {
+        Some(nl) => {
+            let content_len = if nl > 0 && rem.as_bytes()[nl - 1] == b'\r' {
+                nl - 1
+            } else {
+                nl
+            };
+            (&rem[..content_len], pos + content_len, pos + nl + 1)
+        }
+        None => (rem, input.len(), input.len()),
+    }
+}
+
+fn is_in_unified_diff_hunk(input: &str, line_start: usize) -> bool {
+    if line_start == 0 {
+        return false;
+    }
+    let before = input[..line_start].trim_end_matches('\n');
+    for raw in before.rsplit('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with("@@ ") {
+            return true;
+        }
+        if line.is_empty()
+            || line.starts_with([' ', '+', '-'])
+            || line.starts_with("\\ No newline at end of file")
+        {
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn find_escaped_newline_pem_end(
+    same_line_tail: &str,
+    begin_end: usize,
+    pem_end_re: &Regex,
+) -> Option<usize> {
+    let ws_len = same_line_tail.len() - same_line_tail.trim_start_matches([' ', '\t']).len();
+    let after_ws = &same_line_tail[ws_len..];
+    let after_first_nl = strip_escaped_newline_prefix(after_ws)?;
+    let first_nl_len = after_ws.len() - after_first_nl.len();
+
+    let mut pos = ws_len + first_nl_len;
+    let mut block_end = begin_end;
+    let mut seen_body = false;
+
+    while pos < same_line_tail.len() {
+        let rem = &same_line_tail[pos..];
+        let (seg, seg_end_rel, next_pos_rel, has_more) = match next_escaped_newline(rem) {
+            Some((nl_start, nl_end)) => (&rem[..nl_start], nl_start, nl_end, true),
+            None => (rem, rem.len(), rem.len(), false),
+        };
+
+        let trimmed_start = seg.trim_start_matches([' ', '\t']);
+        let leading_ws = seg.len() - trimmed_start.len();
+
+        if let Some(end_match) = pem_end_re.find(trimmed_start) {
+            block_end = begin_end + pos + leading_ws + end_match.end();
+            break;
+        }
+
+        if has_more {
+            let trimmed = trimmed_start.trim_end_matches([' ', '\t']);
+            if trimmed.is_empty() {
+                pos += next_pos_rel;
+                continue;
+            }
+            if !seen_body && is_pem_metadata_header(trimmed) {
+                block_end = begin_end + pos + seg_end_rel;
+                pos += next_pos_rel;
+                continue;
+            }
+            if is_pem_base64_line(trimmed) {
+                seen_body = true;
+                block_end = begin_end + pos + seg_end_rel;
+                pos += next_pos_rel;
+                continue;
+            }
+        }
+
+        // Terminal segment (either end of line, or a string closed before another `\n` later on
+        // the same physical line such as minified JSON): stop right before any closing quote.
+        if let Some(consumed_len) = match_escaped_pem_terminal_segment(trimmed_start, seen_body) {
+            block_end = begin_end + pos + leading_ws + consumed_len;
+        }
+        break;
+    }
+
+    (block_end > begin_end).then_some(block_end)
+}
+
+fn match_escaped_pem_terminal_segment(trimmed_start: &str, seen_body: bool) -> Option<usize> {
+    let end_before_quote = trimmed_start
+        .find(['"', '\'', '`'])
+        .unwrap_or(trimmed_start.len());
+    let final_candidate = trimmed_start[..end_before_quote].trim_end_matches([' ', '\t']);
+    if !seen_body && is_pem_metadata_header(final_candidate) {
+        return Some(final_candidate.len());
+    }
+
+    let b64_len = trimmed_start
+        .bytes()
+        .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        .count();
+    if b64_len == 0 {
+        return None;
+    }
+
+    let candidate = &trimmed_start[..b64_len];
+    let after_b64 = trimmed_start[b64_len..].trim_start_matches([' ', '\t']);
+    let terminated_cleanly = after_b64.is_empty() || after_b64.starts_with(['"', '\'', '`']);
+    let looks_like_key_chunk =
+        seen_body || candidate.len() >= 8 || !candidate.bytes().all(|b| b.is_ascii_lowercase());
+    (terminated_cleanly && looks_like_key_chunk && is_pem_base64_line(candidate)).then_some(b64_len)
+}
+
+fn strip_escaped_newline_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix(r"\r\n").or_else(|| s.strip_prefix(r"\n"))
+}
+
+fn next_escaped_newline(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 3 < bytes.len() && &bytes[i..i + 4] == br"\r\n" {
+                return Some((i, i + 4));
+            }
+            if bytes[i + 1] == b'n' {
+                return Some((i, i + 2));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_inline_pem_end(
+    same_line_tail: &str,
+    begin_end: usize,
+    pem_end_re: &Regex,
+) -> Option<usize> {
+    let trimmed_start = same_line_tail.trim_start_matches([' ', '\t']);
+    let leading_ws = same_line_tail.len() - trimmed_start.len();
+
+    if let Some(end_match) = pem_end_re.find(trimmed_start) {
+        return Some(begin_end + leading_ws + end_match.end());
+    }
+
+    let footer_rel = trimmed_start.find("-----END ")?;
+    let end_match = pem_end_re.find(&trimmed_start[footer_rel..])?;
+    let between = trimmed_start[..footer_rel].trim_end_matches([' ', '\t']);
+    let mut saw_token = false;
+    let mut all_short_lowercase = true;
+
+    for tok in between
+        .split([' ', '\t'])
+        .filter(|segment| !segment.is_empty())
+    {
+        if !is_pem_base64_line(tok) {
+            return None;
+        }
+        saw_token = true;
+        if tok.len() >= 16 || !tok.bytes().all(|b| b.is_ascii_lowercase()) {
+            all_short_lowercase = false;
+        }
+    }
+    if !saw_token {
+        return None;
+    }
+
+    // Avoid bridging prose with short lowercase words between BEGIN and END markers
+    // (for example: "Replace <BEGIN> with <END>" or "Match <BEGIN> up to <END>").
+    let separated_by_spaces = leading_ws > 0 && footer_rel > between.len();
+    if separated_by_spaces && all_short_lowercase {
+        return None;
+    }
+
+    Some(begin_end + leading_ws + footer_rel + end_match.end())
+}
+
+fn strip_optional_diff_prefix_len(raw_line: &str, allow_diff_prefix: bool) -> usize {
+    if !allow_diff_prefix {
+        return 0;
+    }
+    let is_diff_minus = raw_line.starts_with('-')
+        && (!raw_line.starts_with("-----END ") || raw_line.starts_with("------END "));
+    usize::from(raw_line.starts_with(['+', ' ']) || is_diff_minus)
+}
+
+fn is_pem_metadata_header(line: &str) -> bool {
+    let Some((name, _value)) = line.split_once(':') else {
+        return false;
+    };
+    const HEADERS: &[&str] = &[
+        "Proc-Type",
+        "DEK-Info",
+        "Content-Domain",
+        "Key-Info",
+        "MIC-Info",
+        "Originator-Certificate",
+        "Originator-ID-Asymmetric",
+        "Originator-ID-Symmetric",
+        "Issuer-Certificate",
+        "Recipient-ID-Asymmetric",
+        "Recipient-ID-Symmetric",
+    ];
+    HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+fn is_pem_base64_line(line: &str) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut pad = 0usize;
+    while pad < 2 && pad < bytes.len() && bytes[bytes.len() - 1 - pad] == b'=' {
+        pad += 1;
+    }
+    let core = &bytes[..bytes.len() - pad];
+    !core.is_empty()
+        && core
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        && core.iter().any(|b| b.is_ascii_alphanumeric())
 }
 
 fn looks_like_bearer_token(token: &str) -> bool {
@@ -1334,6 +1603,204 @@ fn after_pem() -> bool { true }";
         assert!(clean_source.contains("\";"));
         assert!(clean_source.contains("fn after_pem() -> bool { true }"));
         assert!(!clean_source.contains("MIIEowIBAAKCAQEA"));
+    }
+
+    #[test]
+    fn unterminated_pem_in_multi_file_diff_does_not_bridge_into_later_file() {
+        let multi_file_diff = "\
+diff --git a/crates/issuefox-core/src/agent/tools.rs b/crates/issuefox-core/src/agent/tools.rs
+index 1111111..2222222 100644
+--- a/crates/issuefox-core/src/agent/tools.rs
++++ b/crates/issuefox-core/src/agent/tools.rs
+@@ -440,6 +440,8 @@
++-----BEGIN RSA PRIVATE KEY-----
++MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn
++\",
++        )
++        .unwrap();
++pub fn preserved_in_file_one() {}
+diff --git a/crates/issuefox-core/src/git/mod.rs b/crates/issuefox-core/src/git/mod.rs
+index 3333333..4444444 100644
+--- a/crates/issuefox-core/src/git/mod.rs
++++ b/crates/issuefox-core/src/git/mod.rs
+@@ -1190,6 +1190,10 @@
++pub fn before_second_key() {}
++-----BEGIN RSA PRIVATE KEY-----
++Proc-Type: 4,ENCRYPTED
++DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF
++
++MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M
++bPxRfiCYEXAMPLEKEYDATA1234567890abcdef==
++-----END RSA PRIVATE KEY-----
++pub fn after_second_key() {}";
+
+        let clean = redact_secrets(multi_file_diff);
+
+        assert_eq!(clean.matches("[REDACTED_PRIVATE_KEY]").count(), 2);
+        assert!(clean.contains("+[REDACTED_PRIVATE_KEY]\n+\","));
+        assert!(clean.contains("+pub fn preserved_in_file_one() {}"));
+        assert!(clean.contains(
+            "diff --git a/crates/issuefox-core/src/git/mod.rs b/crates/issuefox-core/src/git/mod.rs"
+        ));
+        assert!(clean.contains("@@ -1190,6 +1190,10 @@"));
+        assert!(clean.contains("+pub fn before_second_key() {}"));
+        assert!(clean.contains("+pub fn after_second_key() {}"));
+        assert!(!clean.contains("MIIEowIBAAKCAQEA"));
+        assert!(!clean.contains("bPxRfiCYEXAMPLEKEYDATA"));
+        assert!(!clean.contains("DEK-Info:"));
+        assert!(!clean.contains("-----END RSA PRIVATE KEY-----"));
+
+        // Even when file 1 ends right at the diff boundary and file 2 has a bare END footer,
+        // the unterminated block in file 1 must stop before `diff --git` and `@@`.
+        let boundary_diff = "\
+diff --git a/file1.txt b/file1.txt
+@@ -1,2 +1,2 @@
++-----BEGIN EC PRIVATE KEY-----
++MHcCAQEEIPsecretBase64LineOne
+diff --git a/file2.txt b/file2.txt
+@@ -1,2 +1,2 @@
++pub fn untouched_between_files() {}
++-----END EC PRIVATE KEY-----";
+
+        let clean_boundary = redact_secrets(boundary_diff);
+        assert!(
+            clean_boundary.contains("+[REDACTED_PRIVATE_KEY]\ndiff --git a/file2.txt b/file2.txt")
+        );
+        assert!(clean_boundary.contains("@@ -1,2 +1,2 @@\n+pub fn untouched_between_files() {}"));
+        assert!(!clean_boundary.contains("MHcCAQEEIPsecretBase64LineOne"));
+    }
+
+    #[test]
+    fn unterminated_pem_in_source_file_stops_at_first_non_pem_line() {
+        let source_file = "\
+fn read_file_fixture() {
+    let fixture = \"\\
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn
+\",
+    );
+    assert!(!fixture.is_empty());
+}
+
+pub fn trailing_helper() -> usize {
+    42
+}
+
+const HEADER_ONLY: &str = \"-----BEGIN PRIVATE KEY-----\";
+const HOST: &str = \"localhost\";
+";
+
+        let clean = redact_secrets(source_file);
+
+        assert!(clean.contains("[REDACTED_PRIVATE_KEY]\n\","));
+        assert!(clean.contains("assert!(!fixture.is_empty());"));
+        assert!(clean.contains("pub fn trailing_helper() -> usize"));
+        assert!(clean.contains("42"));
+        assert!(clean.contains("const HEADER_ONLY: &str = \"[REDACTED_PRIVATE_KEY]\";"));
+        assert!(clean.contains("const HOST: &str = \"localhost\";"));
+        assert!(!clean.contains("MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn"));
+    }
+
+    #[test]
+    fn pem_redaction_handles_metadata_crlf_diff_rotation_and_lookalikes() {
+        // Encrypted PEM with RFC 1421 metadata headers, blank separator, and CRLF line endings
+        let encrypted_crlf = concat!(
+            "before = 1\r\n",
+            "-----BEGIN RSA PRIVATE KEY-----\r\n",
+            "Proc-Type: 4,ENCRYPTED\r\n",
+            "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\r\n",
+            "\r\n",
+            "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\r\n",
+            "AQ==\r\n",
+            "-----END RSA PRIVATE KEY-----\r\n",
+            "after = 2\r\n",
+        );
+        assert_eq!(
+            redact_secrets(encrypted_crlf),
+            "before = 1\r\n[REDACTED_PRIVATE_KEY]\r\nafter = 2\r\n"
+        );
+
+        // Unterminated PEM followed by blank lines, assignments, dividers, and YAML keys
+        let lookalikes = "\
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn
+
+HOST=localhost
+===
+///
+timeout: 30";
+        assert_eq!(
+            redact_secrets(lookalikes),
+            "[REDACTED_PRIVATE_KEY]\n\nHOST=localhost\n===\n///\ntimeout: 30"
+        );
+
+        // Diff removing old key and adding new key (including 6-hyphen `------END` line)
+        let rotated_diff = "\
+@@ -1,4 +1,4 @@
+ -----BEGIN RSA PRIVATE KEY-----
+-MIIEowIBAAKCAQEAoldKeyData123456
++MIIEowIBAAKCAQEAnewKeyData654321
+ -----END RSA PRIVATE KEY-----
+------BEGIN EC PRIVATE KEY-----
+-MHcCAQEEIPremovedKeyData1234567
+------END EC PRIVATE KEY-----
++pub fn keep_me() {}";
+        assert_eq!(
+            redact_secrets(rotated_diff),
+            "@@ -1,4 +1,4 @@\n [REDACTED_PRIVATE_KEY]\n-[REDACTED_PRIVATE_KEY]\n+pub fn keep_me() {}"
+        );
+
+        // Indented non-diff YAML block scalar followed by a YAML list item does not swallow `- item`
+        let yaml_indented = "\
+key: |
+  -----BEGIN RSA PRIVATE KEY-----
+  MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn
+- item
+- next_item";
+        assert_eq!(
+            redact_secrets(yaml_indented),
+            "key: |\n  [REDACTED_PRIVATE_KEY]\n- item\n- next_item"
+        );
+    }
+
+    #[test]
+    fn pem_redaction_handles_inline_and_escaped_single_line_keys() {
+        // Single-line compact and space-flattened PEM vs prose mentioning both markers
+        let inline = "\
+compact=\"-----BEGIN PRIVATE KEY-----MIIEowIBAAKCAQEA==-----END PRIVATE KEY-----\"
+flattened=\"-----BEGIN PRIVATE KEY----- MIIEowIBAAKCAQEA bPxRfiCYEXAMPLEKEY== -----END PRIVATE KEY-----\"
+// Replace -----BEGIN PRIVATE KEY----- with -----END PRIVATE KEY-----
+// Match -----BEGIN PRIVATE KEY----- up to -----END PRIVATE KEY-----";
+        let clean_inline = redact_secrets(inline);
+        assert!(clean_inline.contains("compact=\"[REDACTED_PRIVATE_KEY]\""));
+        assert!(clean_inline.contains("flattened=\"[REDACTED_PRIVATE_KEY]\""));
+        assert!(
+            clean_inline
+                .contains("// Replace [REDACTED_PRIVATE_KEY] with -----END PRIVATE KEY-----")
+        );
+        assert!(
+            clean_inline
+                .contains("// Match [REDACTED_PRIVATE_KEY] up to -----END PRIVATE KEY-----")
+        );
+
+        // Single-line `\n`-escaped PEM keys (JSON credentials, `.env`, minified multi-key JSON)
+        let escaped_json = r#"{"private_key": "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn\nbPxRfiCYEXAMPLEKEYDATA==\n-----END RSA PRIVATE KEY-----", "client_email": "bot@example.com"}"#;
+        assert_eq!(
+            redact_secrets(escaped_json),
+            r#"{"private_key": "[REDACTED_PRIVATE_KEY]", "client_email": "bot@example.com"}"#
+        );
+
+        let escaped_minified = r#"{"k1": "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn", "k2": "-----BEGIN EC PRIVATE KEY-----\r\nMHcCAQEEIPsecretBase64\r\n-----END EC PRIVATE KEY-----"}"#;
+        assert_eq!(
+            redact_secrets(escaped_minified),
+            r#"{"k1": "[REDACTED_PRIVATE_KEY]", "k2": "[REDACTED_PRIVATE_KEY]"}"#
+        );
+
+        let escaped_header_only = r#"assert!(s.contains("-----BEGIN RSA PRIVATE KEY-----\n"));"#;
+        assert_eq!(
+            redact_secrets(escaped_header_only),
+            r#"assert!(s.contains("[REDACTED_PRIVATE_KEY]\n"));"#
+        );
     }
 
     #[test]
