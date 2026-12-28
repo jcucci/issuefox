@@ -796,53 +796,63 @@ impl Config {
             }
         }
 
-        if let Ok(kind_str) = std::env::var("ISSUEFOX_PROVIDER")
-            && let Ok(kind) = ProviderKind::from_str(&kind_str)
-        {
-            config.provider.kind = kind;
-        }
-        if let Ok(model) = std::env::var("ISSUEFOX_MODEL")
-            && !model.trim().is_empty()
-        {
-            config.provider.model = Some(model);
-        }
-        if let Ok(base_url) = std::env::var("ISSUEFOX_BASE_URL")
-            && !base_url.trim().is_empty()
-        {
-            config.provider.base_url = Some(base_url);
-        }
-        if let Ok(level_str) = std::env::var("ISSUEFOX_THINKING_LEVEL")
-            && let Ok(level) = ThinkingLevel::from_str(&level_str)
-        {
-            config.provider.thinking_level = Some(level);
-        }
-        if let Ok(level_str) = std::env::var("ISSUEFOX_SCORER_THINKING_LEVEL")
-            && let Ok(level) = ThinkingLevel::from_str(&level_str)
-        {
-            config.provider.scorer_thinking_level = Some(level);
-        }
-        if let Ok(kind_str) = std::env::var("ISSUEFOX_TRACKER")
-            && let Ok(kind) = TrackerKind::from_str(&kind_str)
-        {
-            config.switch_tracker_kind(kind);
-        }
-        if let Ok(url) = std::env::var("ISSUEFOX_TRACKER_URL")
-            && !url.trim().is_empty()
-        {
-            config.tracker.api_base_url = Some(url.trim().to_string());
-        }
-        if let Ok(project) = std::env::var("ISSUEFOX_GITLAB_PROJECT")
-            && !project.trim().is_empty()
-        {
-            config.tracker.project = Some(project.trim().to_string());
-        }
-        if let Ok(team) = std::env::var("ISSUEFOX_LINEAR_TEAM")
-            && !team.trim().is_empty()
-        {
-            config.tracker.team = Some(team.trim().to_string());
-        }
+        config.apply_env_overrides(|name| std::env::var(name).ok())?;
 
         Ok(config)
+    }
+
+    fn apply_env_overrides(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+        let get = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+        let trimmed = |name: &str| get(name).map(|v| v.trim().to_string());
+
+        if let Some(kind_str) = trimmed("ISSUEFOX_PROVIDER") {
+            let kind = ProviderKind::from_str(&kind_str).with_context(|| {
+                format!(
+                    "Invalid ISSUEFOX_PROVIDER value '{kind_str}'. Valid providers: antigravity, gemini, anthropic, openai, openrouter, ollama, lmstudio, openai-compat"
+                )
+            })?;
+            self.provider.kind = kind;
+        }
+        if let Some(model) = get("ISSUEFOX_MODEL") {
+            self.provider.model = Some(model);
+        }
+        if let Some(base_url) = get("ISSUEFOX_BASE_URL") {
+            self.provider.base_url = Some(base_url);
+        }
+        if let Some(level_str) = trimmed("ISSUEFOX_THINKING_LEVEL") {
+            let level = ThinkingLevel::from_str(&level_str).with_context(|| {
+                format!(
+                    "Invalid ISSUEFOX_THINKING_LEVEL value '{level_str}'. Valid levels: off, low, medium, high"
+                )
+            })?;
+            self.provider.thinking_level = Some(level);
+        }
+        if let Some(level_str) = trimmed("ISSUEFOX_SCORER_THINKING_LEVEL") {
+            let level = ThinkingLevel::from_str(&level_str).with_context(|| {
+                format!(
+                    "Invalid ISSUEFOX_SCORER_THINKING_LEVEL value '{level_str}'. Valid levels: off, low, medium, high"
+                )
+            })?;
+            self.provider.scorer_thinking_level = Some(level);
+        }
+        if let Some(kind_str) = trimmed("ISSUEFOX_TRACKER") {
+            let kind = TrackerKind::from_str(&kind_str).with_context(|| {
+                format!(
+                    "Invalid ISSUEFOX_TRACKER value '{kind_str}'. Valid trackers: github, gitlab, linear"
+                )
+            })?;
+            self.switch_tracker_kind(kind);
+        }
+        if let Some(url) = trimmed("ISSUEFOX_TRACKER_URL") {
+            self.tracker.api_base_url = Some(url);
+        }
+        if let Some(project) = trimmed("ISSUEFOX_GITLAB_PROJECT") {
+            self.tracker.project = Some(project);
+        }
+        if let Some(team) = trimmed("ISSUEFOX_LINEAR_TEAM") {
+            self.tracker.team = Some(team);
+        }
+        Ok(())
     }
 
     fn merge_file(&mut self, path: &Path) -> Result<()> {
@@ -1540,5 +1550,49 @@ repo = "octo/legacy-repo"
             "https://ghe.corp/api/v3"
         );
         assert_eq!(hybrid_override.tracker.resolved_token_env(), "GHE_TOKEN");
+    }
+
+    #[test]
+    fn invalid_enum_env_values_are_reported_with_name_and_valid_options() {
+        let cases = [
+            ("ISSUEFOX_PROVIDER", "gpt", "antigravity, gemini"),
+            ("ISSUEFOX_THINKING_LEVEL", "max", "off, low, medium, high"),
+            (
+                "ISSUEFOX_SCORER_THINKING_LEVEL",
+                "max",
+                "off, low, medium, high",
+            ),
+            ("ISSUEFOX_TRACKER", "gitalb", "github, gitlab, linear"),
+        ];
+        for (name, value, valid) in cases {
+            let mut cfg = Config::default();
+            let env = std::collections::HashMap::from([(name.to_string(), value.to_string())]);
+            let err = cfg
+                .apply_env_overrides(|key| env.get(key).cloned())
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(name), "{msg}");
+            assert!(msg.contains(valid), "{msg}");
+        }
+    }
+
+    #[test]
+    fn empty_enum_env_values_are_treated_as_unset() {
+        let mut cfg = Config::default();
+        let env = std::collections::HashMap::from([
+            ("ISSUEFOX_PROVIDER".to_string(), " \t ".to_string()),
+            ("ISSUEFOX_THINKING_LEVEL".to_string(), "".to_string()),
+            (
+                "ISSUEFOX_SCORER_THINKING_LEVEL".to_string(),
+                "  ".to_string(),
+            ),
+            ("ISSUEFOX_TRACKER".to_string(), "\n".to_string()),
+        ]);
+        cfg.apply_env_overrides(|key| env.get(key).cloned())
+            .unwrap();
+        assert_eq!(cfg.provider.kind, ProviderKind::Antigravity);
+        assert!(cfg.provider.thinking_level.is_none());
+        assert!(cfg.provider.scorer_thinking_level.is_none());
+        assert_eq!(cfg.tracker.kind, TrackerKind::Github);
     }
 }
