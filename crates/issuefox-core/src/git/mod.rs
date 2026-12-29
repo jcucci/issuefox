@@ -438,27 +438,50 @@ fn collect_paths_scope(
     context_files: Vec<FileSnapshot>,
     budget: usize,
 ) -> Result<CodeScope> {
+    let canonical_root = root.canonicalize().with_context(|| {
+        format!(
+            "Failed to canonicalize repository root '{}'",
+            root.display()
+        )
+    })?;
+
     let mut candidate_files = Vec::new();
     for p in paths {
         let full = root.join(p);
-        if full.is_file() {
-            if let Ok(rel) = full.strip_prefix(root) {
-                let rel_s = rel.to_string_lossy().replace('\\', "/");
-                if !is_excluded(&rel_s, ignore_set) {
-                    candidate_files.push(rel_s);
-                }
-            }
-        } else if full.is_dir() {
-            for entry in WalkBuilder::new(&full).hidden(true).build().flatten() {
-                if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
-                    && let Ok(rel) = entry.path().strip_prefix(root)
-                {
+        match resolve_safe_canonical_path(&canonical_root, &full) {
+            Some(ResolvedRepoPath::File(canonical)) => {
+                if let Ok(rel) = canonical.strip_prefix(&canonical_root) {
                     let rel_s = rel.to_string_lossy().replace('\\', "/");
                     if !is_excluded(&rel_s, ignore_set) {
                         candidate_files.push(rel_s);
                     }
                 }
             }
+            Some(ResolvedRepoPath::Dir(canonical)) => {
+                for entry in WalkBuilder::new(&canonical).hidden(true).build().flatten() {
+                    if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                        continue;
+                    }
+                    if let Ok(lexical_rel) = entry.path().strip_prefix(&canonical_root) {
+                        let lexical_s = lexical_rel.to_string_lossy().replace('\\', "/");
+                        if is_excluded(&lexical_s, ignore_set) {
+                            continue;
+                        }
+                    }
+                    let Some(ResolvedRepoPath::File(entry_canonical)) =
+                        resolve_safe_canonical_path(&canonical_root, entry.path())
+                    else {
+                        continue;
+                    };
+                    if let Ok(rel) = entry_canonical.strip_prefix(&canonical_root) {
+                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        if !is_excluded(&rel_s, ignore_set) {
+                            candidate_files.push(rel_s);
+                        }
+                    }
+                }
+            }
+            None => {}
         }
     }
     candidate_files.sort();
@@ -570,12 +593,44 @@ fn collect_snapshots_within_budget(
     snapshots
 }
 
-pub fn read_safe_snapshot(root: &Path, rel_path: &str, max_chars: usize) -> Option<FileSnapshot> {
-    let path = root.join(rel_path);
-    if !path.is_file() || is_secret_path(&path) {
+enum ResolvedRepoPath {
+    File(PathBuf),
+    Dir(PathBuf),
+}
+
+fn resolve_safe_canonical_path(
+    canonical_root: &Path,
+    candidate: &Path,
+) -> Option<ResolvedRepoPath> {
+    let canonical = candidate.canonicalize().ok()?;
+    if !canonical.starts_with(canonical_root) {
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if meta.is_file() {
+        if is_secret_path(candidate) || is_secret_path(&canonical) {
+            return None;
+        }
+        Some(ResolvedRepoPath::File(canonical))
+    } else if meta.is_dir() {
+        Some(ResolvedRepoPath::Dir(canonical))
+    } else {
+        None
+    }
+}
+
+pub fn read_safe_snapshot(root: &Path, rel_path: &str, max_chars: usize) -> Option<FileSnapshot> {
+    let requested = Path::new(rel_path);
+    if requested.is_absolute() || requested.has_root() {
+        return None;
+    }
+    let canonical_root = root.canonicalize().ok()?;
+    let path = root.join(requested);
+    let ResolvedRepoPath::File(canonical) = resolve_safe_canonical_path(&canonical_root, &path)?
+    else {
+        return None;
+    };
+    let bytes = std::fs::read(&canonical).ok()?;
     // Skip binary files
     if bytes.iter().take(1024).any(|&b| b == 0) {
         return None;
@@ -1908,5 +1963,254 @@ Config { api_key: resolved_key, timeout: 30 }";
         scope.clamp_to_budget(prev_len); // 80% code budget lands inside or below the old suffix
         assert_eq!(scope.diff_text.matches("[truncated]").count(), 1);
         assert!(scope.diff_text.ends_with(TRUNCATION_SUFFIX));
+    }
+
+    #[test]
+    fn read_safe_snapshot_enforces_containment_and_secret_checks() {
+        let parent = tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        let sibling = parent.path().join("repo-sibling");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::create_dir_all(repo.join("certs")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let outside_file = parent.path().join("outside.txt");
+        let sibling_file = sibling.join("leak.txt");
+        let in_repo_file = repo.join("README.md");
+        let env_file = repo.join(".env");
+        let pem_file = repo.join("certs/server.pem");
+
+        std::fs::write(&outside_file, "outside secret data\n").unwrap();
+        std::fs::write(&sibling_file, "sibling prefix trap\n").unwrap();
+        std::fs::write(&in_repo_file, "# Safe Readme\n").unwrap();
+        std::fs::write(&env_file, "APP_ENV=test\n").unwrap();
+        std::fs::write(&pem_file, "fake cert payload\n").unwrap();
+
+        // Legitimate in-repo relative path succeeds.
+        let ok = read_safe_snapshot(&repo, "README.md", 1_000).unwrap();
+        assert_eq!(ok.path, "README.md");
+        assert!(ok.content.contains("# Safe Readme"));
+
+        // Direct secret files are rejected.
+        assert!(read_safe_snapshot(&repo, ".env", 1_000).is_none());
+        assert!(read_safe_snapshot(&repo, "certs/server.pem", 1_000).is_none());
+
+        // Relative `../` traversals escaping the repo (including sibling prefix trap) are rejected.
+        assert!(read_safe_snapshot(&repo, "../outside.txt", 1_000).is_none());
+        assert!(read_safe_snapshot(&repo, "sub/../../outside.txt", 1_000).is_none());
+        assert!(read_safe_snapshot(&repo, "../repo-sibling/leak.txt", 1_000).is_none());
+
+        // Absolute paths (both outside and inside the repo) are rejected.
+        let outside_abs = outside_file.to_string_lossy().into_owned();
+        let in_repo_abs = in_repo_file.to_string_lossy().into_owned();
+        assert!(read_safe_snapshot(&repo, &outside_abs, 1_000).is_none());
+        assert!(read_safe_snapshot(&repo, &in_repo_abs, 1_000).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            symlink(&outside_file, repo.join("escape_link.txt")).unwrap();
+            symlink(&env_file, repo.join("notes.md")).unwrap();
+            symlink(&pem_file, repo.join("cert_link.txt")).unwrap();
+            symlink(&in_repo_file, repo.join(".env.symlink")).unwrap();
+            symlink(&in_repo_file, repo.join("safe_link.md")).unwrap();
+
+            // Symlinks pointing outside the repo or to secret files are rejected.
+            assert!(read_safe_snapshot(&repo, "escape_link.txt", 1_000).is_none());
+            assert!(read_safe_snapshot(&repo, "notes.md", 1_000).is_none());
+            assert!(read_safe_snapshot(&repo, "cert_link.txt", 1_000).is_none());
+            // Secret-named symlink is rejected even when pointing at a non-secret in-repo file.
+            assert!(read_safe_snapshot(&repo, ".env.symlink", 1_000).is_none());
+            // Safe in-repo symlink pointing at a non-secret in-repo file is permitted.
+            let safe = read_safe_snapshot(&repo, "safe_link.md", 1_000).unwrap();
+            assert!(safe.content.contains("# Safe Readme"));
+        }
+    }
+
+    #[cfg(unix)]
+    fn create_paths_scope_symlinks(
+        repo: &Path,
+        outside_file: &Path,
+        outside_dir: &Path,
+        safe_src: &Path,
+        env_file: &Path,
+        pem_file: &Path,
+    ) -> Vec<String> {
+        use std::os::unix::fs::symlink;
+
+        symlink(outside_file, repo.join("escape_link.txt")).unwrap();
+        symlink(outside_dir, repo.join("escape_dir_link")).unwrap();
+        symlink(env_file, repo.join("notes.md")).unwrap();
+        symlink(pem_file, repo.join("cert_link.txt")).unwrap();
+        symlink(safe_src, repo.join(".env.alias")).unwrap();
+        symlink(env_file, repo.join("docs/nested_env_link.md")).unwrap();
+        symlink(outside_file, repo.join("docs/nested_escape_link.txt")).unwrap();
+
+        [
+            "escape_link.txt",
+            "escape_dir_link",
+            "notes.md",
+            "cert_link.txt",
+            ".env.alias",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    }
+
+    #[cfg(not(unix))]
+    fn create_paths_scope_symlinks(
+        _repo: &Path,
+        _outside_file: &Path,
+        _outside_dir: &Path,
+        _safe_src: &Path,
+        _env_file: &Path,
+        _pem_file: &Path,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[test]
+    fn collect_paths_scope_excludes_traversals_absolute_and_secret_or_external_symlinks() {
+        let parent = tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        let outside_dir = parent.path().join("outside_dir");
+        for dir in [
+            repo.join("src"),
+            repo.join("docs"),
+            repo.join("certs"),
+            outside_dir.clone(),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let outside_file = parent.path().join("outside.txt");
+        let safe_src = repo.join("src/lib.rs");
+        let env_file = repo.join(".env");
+        let pem_file = repo.join("certs/server.pem");
+        std::fs::write(&outside_file, "top secret outside file\n").unwrap();
+        std::fs::write(outside_dir.join("external.txt"), "external file\n").unwrap();
+        std::fs::write(&safe_src, "pub fn ok() -> bool { true }\n").unwrap();
+        std::fs::write(repo.join("docs/guide.md"), "# Guide\n").unwrap();
+        std::fs::write(&env_file, "APP_ENV=test\n").unwrap();
+        std::fs::write(&pem_file, "pem key contents\n").unwrap();
+
+        let unix_paths = create_paths_scope_symlinks(
+            &repo,
+            &outside_file,
+            &outside_dir,
+            &safe_src,
+            &env_file,
+            &pem_file,
+        );
+        let requested_paths: Vec<String> = [
+            "src/lib.rs",
+            "docs",
+            "../outside.txt",
+            "docs/../../outside.txt",
+            "../outside_dir",
+            ".env",
+            "certs/server.pem",
+        ]
+        .into_iter()
+        .map(String::from)
+        .chain([
+            outside_file.to_string_lossy().into_owned(),
+            outside_dir.to_string_lossy().into_owned(),
+        ])
+        .chain(unix_paths)
+        .collect();
+
+        let ignore_set = build_globset(&[]).unwrap();
+        let scope = collect_paths_scope(
+            &repo,
+            &requested_paths,
+            "HEAD",
+            &ignore_set,
+            Vec::new(),
+            50_000,
+        )
+        .unwrap();
+
+        assert_eq!(scope.changed_files, vec!["docs/guide.md", "src/lib.rs"]);
+        let snapshot_paths: Vec<&str> = scope
+            .file_snapshots
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect();
+        assert_eq!(snapshot_paths, vec!["docs/guide.md", "src/lib.rs"]);
+    }
+
+    #[test]
+    fn collect_paths_scope_allows_dot_when_repo_dir_matches_secret_pattern() {
+        let parent = tempdir().unwrap();
+        let key_named_repo = parent.path().join("service.key");
+        std::fs::create_dir_all(&key_named_repo).unwrap();
+        std::fs::write(key_named_repo.join("lib.rs"), "pub fn works() {}\n").unwrap();
+        std::fs::write(key_named_repo.join(".env"), "APP_ENV=test\n").unwrap();
+
+        let ignore_set = build_globset(&[]).unwrap();
+        let dot_scope = collect_paths_scope(
+            &key_named_repo,
+            &[".".to_string()],
+            "HEAD",
+            &ignore_set,
+            Vec::new(),
+            50_000,
+        )
+        .unwrap();
+        assert_eq!(dot_scope.changed_files, vec!["lib.rs"]);
+    }
+
+    #[test]
+    fn collect_context_files_rejects_escape_and_secret_targets() {
+        let parent = tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        std::fs::create_dir_all(repo.join("certs")).unwrap();
+
+        let outside_file = parent.path().join("outside.env");
+        let readme = repo.join("README.md");
+        let env_file = repo.join(".env");
+        let pem_file = repo.join("certs/key.pem");
+
+        std::fs::write(&outside_file, "OUTSIDE=1\n").unwrap();
+        std::fs::write(&readme, "# Repo\n").unwrap();
+        std::fs::write(&env_file, "APP_ENV=test\n").unwrap();
+        std::fs::write(&pem_file, "PEM=1\n").unwrap();
+
+        let base_names = vec![
+            "README.md".to_string(),
+            "../outside.env".to_string(),
+            outside_file.to_string_lossy().into_owned(),
+            ".env".to_string(),
+            "certs/key.pem".to_string(),
+        ];
+
+        let unix_names: Vec<String> = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                symlink(&env_file, repo.join("AGENTS.md")).unwrap();
+                symlink(&pem_file, repo.join("CLAUDE.md")).unwrap();
+                symlink(&outside_file, repo.join("CONTRIBUTING.md")).unwrap();
+                vec![
+                    "AGENTS.md".to_string(),
+                    "CLAUDE.md".to_string(),
+                    "CONTRIBUTING.md".to_string(),
+                ]
+            }
+            #[cfg(not(unix))]
+            {
+                Vec::new()
+            }
+        };
+
+        let names: Vec<String> = base_names.into_iter().chain(unix_names).collect();
+
+        let context = collect_context_files(&repo, &names, 20_000);
+        assert_eq!(context.len(), 1);
+        assert_eq!(context[0].path, "README.md");
     }
 }
