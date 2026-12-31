@@ -1,0 +1,31 @@
+# IssueFox repository configuration
+# Docs: https://github.com/jcucci/issuefox
+
+[provider]
+kind = "antigravity"
+# Scout defaults to gemini-4-neon; Skeptic defaults to gemini-4-hydrogen (via GEMINI_API_KEY).
+
+[tracker]
+kind = "github"
+labels = ["issuefox"]
+include_closed_days = 90
+max_open_issues = 200
+
+[scan]
+default_focus = ["bugs", "security", "tests", "tech-debt"]
+context_files = ["README.md", "docs/PRD.md"]
+ignore_paths = [
+  "Cargo.lock",
+  "target/**",
+]
+max_suggestions = 5
+
+[scoring]
+min_human_score = 7
+include_low = false
+
+[ci]
+auto_create = true
+auto_create_min_human_score = 8
+auto_create_min_ai_score = 7
+max_create = 3

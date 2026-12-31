@@ -2,7 +2,8 @@ name: IssueFox Follow-Up Scout
 
 on:
   pull_request:
-    types: [closed]
+    branches: [main]
+    types: [opened, synchronize, reopened, closed]
   workflow_dispatch:
     inputs:
       range:
@@ -15,14 +16,32 @@ on:
         required: false
         default: true
         type: boolean
+      pr_number:
+        description: 'Optional PR number to post/update a collapsible summary comment on'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: issuefox-${{ github.ref }}-${{ github.event.action == 'closed' && 'merged' || 'pr' }}
+  cancel-in-progress: ${{ github.event.action != 'closed' }}
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
 
 jobs:
   issuefox:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    name: IssueFox · ${{ github.event.action == 'closed' && 'merged follow-up scout' || (github.event_name == 'workflow_dispatch' && 'manual scout' || 'pr preview comment') }}
+    if: >-
+      (
+        github.event_name == 'workflow_dispatch'
+        || github.event.action != 'closed'
+        || github.event.pull_request.merged == true
+      )
+      && !endsWith(github.actor, '[bot]')
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
     env:
       # Pin a release tag (e.g. v0.1.0) for reproducible CI runs, or use "latest".
       ISSUEFOX_VERSION: latest
@@ -42,7 +61,8 @@ jobs:
             echo "configured=true" >> "${GITHUB_OUTPUT}"
           fi
 
-      - if: steps.auth.outputs.configured == 'true'
+      - name: Checkout repository
+        if: steps.auth.outputs.configured == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
@@ -50,10 +70,7 @@ jobs:
       # Downloads and SHA256-verifies the prebuilt release binary for fast CI runs.
       # Fallback (building from source): if no GitHub Release exists yet (or when
       # testing unreleased changes inside the issuefox repository), this workflow
-      # falls back to `cargo build --release -p issuefox-cli`. In external repos,
-      # pin `ISSUEFOX_VERSION` to a published tag (e.g. `v0.1.0`) or replace this
-      # step with a `cargo install --git https://github.com/jcucci/issuefox issuefox-cli`
-      # step.
+      # falls back to `cargo build --release -p issuefox-cli` with Cargo caching.
       - name: Download issuefox release binary
         id: download
         if: steps.auth.outputs.configured == 'true'
@@ -120,7 +137,7 @@ jobs:
 
           if [ "${downloaded}" != "true" ]; then
             if [ -f "crates/issuefox-cli/Cargo.toml" ]; then
-              echo "::warning::No prebuilt release binary found for ${ISSUEFOX_REPO}@${ISSUEFOX_VERSION}; falling back to building from source."
+              echo "::notice::No prebuilt release binary found for ${ISSUEFOX_REPO}@${ISSUEFOX_VERSION}; falling back to cached source build."
               echo "installed=false" >> "${GITHUB_OUTPUT}"
               exit 0
             fi
@@ -147,6 +164,12 @@ jobs:
         if: steps.auth.outputs.configured == 'true' && steps.download.outputs.installed != 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
+      - name: Cache Cargo artifacts (source fallback)
+        if: steps.auth.outputs.configured == 'true' && steps.download.outputs.installed != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: issuefox-scout
+
       - name: Build issuefox from source (fallback)
         if: steps.auth.outputs.configured == 'true' && steps.download.outputs.installed != 'true'
         shell: bash
@@ -165,13 +188,17 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           INPUT_RANGE: ${{ inputs.range }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
         run: |
           set -euo pipefail
+
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             scan_range="${INPUT_RANGE:-HEAD~1..HEAD}"
           else
@@ -196,8 +223,22 @@ jobs:
             fi
             scan_range="${merge_base}..${PR_HEAD_SHA}"
           fi
-          scan_args=(scan --ci --provider antigravity --range "${scan_range}" --format md)
-          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_DRY_RUN}" = "true" ]; then
-            scan_args+=(--dry-run)
+
+          scan_args=(scan --ci --range "${scan_range}" --format md)
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "${INPUT_DRY_RUN}" = "true" ]; then
+              scan_args+=(--dry-run)
+            fi
+            if [ -n "${INPUT_PR_NUMBER}" ]; then
+              scan_args+=(--pr-comment "${INPUT_PR_NUMBER}")
+            fi
+          elif [ "${EVENT_ACTION}" = "closed" ] && [ "${PR_MERGED}" = "true" ]; then
+            # Merged PR: auto-create high-scoring follow-up issues per .issuefox.toml [ci].
+            :
+          else
+            # Open PR: post/update collapsible summary comment without creating issues yet.
+            scan_args+=(--dry-run --pr-comment "${PR_NUMBER}")
           fi
+
           issuefox "${scan_args[@]}" >> "$GITHUB_STEP_SUMMARY"
