@@ -7,6 +7,9 @@ use crate::git::{is_secret_path, redact_secrets, truncate_str};
 use crate::llm::ToolSpec;
 use crate::tracker::ExistingIssue;
 
+/// Maximum characters returned from a single `read_file` tool call to bound multi-turn token replay.
+pub const READ_FILE_MAX_CHARS: usize = 8_000;
+
 pub struct RepoToolbox<'a> {
     repo_root: PathBuf,
     issues: &'a [ExistingIssue],
@@ -176,7 +179,7 @@ impl<'a> RepoToolbox<'a> {
         for (idx, line) in lines[start - 1..slice_end].iter().enumerate() {
             out.push_str(&format!("{:>4} | {line}\n", start.saturating_add(idx)));
         }
-        truncate_str(&out, 12_000)
+        truncate_str(&out, READ_FILE_MAX_CHARS)
     }
 
     fn search_code(&self, args: &Value) -> String {
@@ -340,6 +343,14 @@ mod tests {
 
         let ok_res = toolbox.execute("read_file", &json!({ "path": "lib.rs" }));
         assert!(ok_res.contains("pub fn hello"));
+
+        // Large files are capped at READ_FILE_MAX_CHARS to avoid quadratic multi-turn replay.
+        let large_line = "x".repeat(200);
+        let large_body: String = (0..100).map(|_| format!("{large_line}\n")).collect();
+        std::fs::write(dir.path().join("large.rs"), large_body).unwrap();
+        let truncated = toolbox.execute("read_file", &json!({ "path": "large.rs" }));
+        assert!(truncated.contains("[truncated]"));
+        assert!(truncated.len() <= READ_FILE_MAX_CHARS + 64);
     }
 
     #[test]

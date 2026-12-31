@@ -43,6 +43,26 @@ struct ChatUsage {
     input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    input_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+    #[serde(default)]
+    output_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -314,12 +334,32 @@ impl LlmProvider for OpenAiCompatProvider {
         let usage = parsed.usage.and_then(|u| {
             let input = u.prompt_tokens.or(u.input_tokens);
             let output = u.completion_tokens.or(u.output_tokens);
-            if input.is_none() && output.is_none() {
+            let cached = u
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .or_else(|| {
+                    u.input_tokens_details
+                        .as_ref()
+                        .and_then(|d| d.cached_tokens)
+                });
+            let reasoning = u
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens)
+                .or_else(|| {
+                    u.output_tokens_details
+                        .as_ref()
+                        .and_then(|d| d.reasoning_tokens)
+                });
+            if input.is_none() && output.is_none() && cached.is_none() && reasoning.is_none() {
                 None
             } else {
                 Some(TokenUsage {
                     input_tokens: input.unwrap_or(0),
                     output_tokens: output.unwrap_or(0),
+                    thoughts_tokens: reasoning.unwrap_or(0),
+                    cached_input_tokens: cached.unwrap_or(0),
                 })
             }
         });
@@ -398,6 +438,8 @@ mod tests {
             Some(TokenUsage {
                 input_tokens: 321,
                 output_tokens: 45,
+                thoughts_tokens: 0,
+                cached_input_tokens: 0,
             })
         );
     }
@@ -474,6 +516,8 @@ mod tests {
             Some(TokenUsage {
                 input_tokens: 100,
                 output_tokens: 25,
+                thoughts_tokens: 0,
+                cached_input_tokens: 0,
             })
         );
     }
@@ -533,7 +577,13 @@ mod tests {
                     "prompt_tokens": 250,
                     "completion_tokens": 75,
                     "input_tokens": 250,
-                    "output_tokens": 75
+                    "output_tokens": 75,
+                    "prompt_tokens_details": {
+                        "cached_tokens": 120
+                    },
+                    "completion_tokens_details": {
+                        "reasoning_tokens": 40
+                    }
                 }
             })))
             .mount(&server)
@@ -567,6 +617,8 @@ mod tests {
             Some(TokenUsage {
                 input_tokens: 250,
                 output_tokens: 75,
+                thoughts_tokens: 40,
+                cached_input_tokens: 120,
             })
         );
     }

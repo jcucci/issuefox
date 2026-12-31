@@ -2,9 +2,12 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::agent::tools::RepoToolbox;
+use crate::agent::{BudgetBreach, ScanBudget, StageUsageError};
+use crate::catalog::ModelPricing;
+use crate::ci::{format_cost_usd, format_token_usage_summary};
 use crate::config::ThinkingLevel;
 use crate::git::{CodeScope, truncate_str};
 use crate::llm::{
@@ -31,11 +34,14 @@ pub struct ScoutParams<'a> {
     pub supports_tools: bool,
     pub max_tool_turns: usize,
     pub max_candidates: usize,
+    pub pricing: Option<ModelPricing>,
+    pub budget: ScanBudget,
 }
 
 pub struct ScoutResult {
     pub candidates: Vec<CandidateIssue>,
     pub usage: TokenUsage,
+    pub budget_breach: Option<BudgetBreach>,
 }
 
 pub async fn run_scout(
@@ -53,10 +59,24 @@ pub async fn run_scout(
         Vec::new()
     };
 
+    if let Some(limit_usd) = params.budget.max_cost_usd
+        && params.pricing.is_none()
+    {
+        warn!(
+            model = params.model,
+            max_cost_usd = limit_usd,
+            "max_cost_usd is configured, but no pricing is available for this model; USD cost guard cannot be enforced"
+        );
+    }
+
     let mut turns_used = 0usize;
+    let mut turns_completed = 0usize;
     let mut total_usage = TokenUsage::default();
+    let mut budget_breach: Option<BudgetBreach> = None;
+
     loop {
-        let allow_tools = !tools.is_empty() && turns_used < params.max_tool_turns;
+        let allow_tools =
+            !tools.is_empty() && turns_used < params.max_tool_turns && budget_breach.is_none();
         let (req_tools, tool_choice) = if allow_tools {
             (tools.clone(), ToolChoice::Auto)
         } else if !tools.is_empty() && turns_used > 0 {
@@ -77,13 +97,59 @@ pub async fn run_scout(
             thinking_level: params.thinking_level,
         };
 
-        let resp = provider
+        let resp = match provider
             .complete(&req)
             .await
-            .context("Stage 1 (Scout) LLM call failed")?;
-        if let Some(usage) = resp.usage {
-            total_usage += usage;
+            .context("Stage 1 (Scout) LLM call failed")
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let estimated_cost_usd = (!total_usage.is_empty())
+                    .then(|| params.pricing.map(|p| p.estimate_cost(total_usage)))
+                    .flatten();
+                log_scout_failure(
+                    params.model,
+                    turns_completed,
+                    total_usage,
+                    estimated_cost_usd,
+                    &err,
+                );
+                return Err(anyhow::Error::new(StageUsageError {
+                    stage: "scout",
+                    model: params.model.to_string(),
+                    turns_completed,
+                    usage: total_usage,
+                    estimated_cost_usd,
+                    source: err,
+                }));
+            }
+        };
+
+        turns_completed += 1;
+        let turn_usage = resp.usage.unwrap_or_default();
+        if resp.usage.is_some() {
+            total_usage += turn_usage;
         }
+        let cumulative_cost = (!total_usage.is_empty())
+            .then(|| params.pricing.map(|p| p.estimate_cost(total_usage)))
+            .flatten();
+
+        info!(
+            stage = "scout",
+            turn = turns_completed,
+            model = params.model,
+            turn_input_tokens = turn_usage.input_tokens,
+            turn_output_tokens = turn_usage.output_tokens,
+            turn_thoughts_tokens = turn_usage.thoughts_tokens,
+            turn_cached_input_tokens = turn_usage.cached_input_tokens,
+            cumulative_input_tokens = total_usage.input_tokens,
+            cumulative_output_tokens = total_usage.output_tokens,
+            cumulative_thoughts_tokens = total_usage.thoughts_tokens,
+            cumulative_cached_input_tokens = total_usage.cached_input_tokens,
+            cumulative_total_tokens = total_usage.total_tokens(),
+            estimated_cost_usd = cumulative_cost,
+            "Scout turn completed"
+        );
 
         if allow_tools && !resp.tool_calls.is_empty() {
             turns_used += 1;
@@ -101,7 +167,22 @@ pub async fn run_scout(
                 let result = toolbox.execute(&call.name, &call.arguments);
                 messages.push(Message::tool_result(call.id, call.name, result));
             }
-            if turns_used >= params.max_tool_turns {
+
+            if let Some(breach) = params.budget.check(total_usage, cumulative_cost) {
+                warn!(
+                    stage = "scout",
+                    turn = turns_completed,
+                    model = params.model,
+                    usage = %format_token_usage_summary(total_usage),
+                    cost = %cumulative_cost.map(format_cost_usd).unwrap_or_else(|| "unknown".into()),
+                    breach = %breach,
+                    "Scout scan budget reached; stopping further tool turns and forcing final synthesis"
+                );
+                messages.push(Message::user(format!(
+                    "Scan budget reached ({breach}). Stop calling tools and return ONLY the final JSON object matching the required schema with no surrounding commentary."
+                )));
+                budget_breach = Some(breach);
+            } else if turns_used >= params.max_tool_turns {
                 messages.push(Message::user(
                     "Tool budget reached. Now return ONLY the final JSON object matching the required schema with no surrounding commentary.",
                 ));
@@ -110,7 +191,7 @@ pub async fn run_scout(
         }
 
         let json_str = extract_json_payload(&resp.content);
-        let parsed: ScoutOutput = serde_json::from_str(json_str).with_context(|| {
+        let parsed: ScoutOutput = match serde_json::from_str(json_str).with_context(|| {
             let finish_note = resp
                 .finish_reason
                 .as_deref()
@@ -120,13 +201,57 @@ pub async fn run_scout(
                 "Stage 1 (Scout) returned invalid JSON{finish_note}. Raw output snippet: {}",
                 truncate_str(&resp.content, 500)
             )
-        })?;
+        }) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                log_scout_failure(
+                    params.model,
+                    turns_completed,
+                    total_usage,
+                    cumulative_cost,
+                    &err,
+                );
+                return Err(anyhow::Error::new(StageUsageError {
+                    stage: "scout",
+                    model: params.model.to_string(),
+                    turns_completed,
+                    usage: total_usage,
+                    estimated_cost_usd: cumulative_cost,
+                    source: err,
+                }));
+            }
+        };
 
         return Ok(ScoutResult {
             candidates: parsed.candidates,
             usage: total_usage,
+            budget_breach,
         });
     }
+}
+
+fn log_scout_failure(
+    model: &str,
+    turns_completed: usize,
+    usage: TokenUsage,
+    estimated_cost_usd: Option<f64>,
+    err: &anyhow::Error,
+) {
+    warn!(
+        stage = "scout",
+        model,
+        turns_completed,
+        input_tokens = usage.input_tokens,
+        output_tokens = usage.output_tokens,
+        thoughts_tokens = usage.thoughts_tokens,
+        cached_input_tokens = usage.cached_input_tokens,
+        total_tokens = usage.total_tokens(),
+        estimated_cost_usd,
+        usage_summary = %format_token_usage_summary(usage),
+        cost_summary = %estimated_cost_usd.map(format_cost_usd).unwrap_or_else(|| "unknown".into()),
+        error = %format!("{err:#}"),
+        "Stage 1 (Scout) failed; accumulated token usage prior to failure (failed in-flight request may also incur provider billing)"
+    );
 }
 
 fn build_scout_system_prompt(focus: &[String], max_candidates: usize) -> String {
@@ -332,6 +457,8 @@ mod tests {
             usage: Some(TokenUsage {
                 input_tokens,
                 output_tokens,
+                thoughts_tokens: 0,
+                cached_input_tokens: 0,
             }),
             finish_reason: Some("tool_use".into()),
         }
@@ -365,6 +492,8 @@ mod tests {
             supports_tools,
             max_tool_turns,
             max_candidates: 5,
+            pricing: None,
+            budget: ScanBudget::default(),
         }
     }
 
@@ -388,6 +517,8 @@ mod tests {
                 Some(TokenUsage {
                     input_tokens: 200,
                     output_tokens: 30,
+                    thoughts_tokens: 0,
+                    cached_input_tokens: 0,
                 }),
             ),
         ]);
@@ -398,11 +529,14 @@ mod tests {
         let result = run_scout(&provider, &params).await.unwrap();
 
         assert!(result.candidates.is_empty());
+        assert_eq!(result.budget_breach, None);
         assert_eq!(
             result.usage,
             TokenUsage {
                 input_tokens: 450,
                 output_tokens: 75,
+                thoughts_tokens: 0,
+                cached_input_tokens: 0,
             }
         );
 
@@ -464,5 +598,180 @@ mod tests {
             assert_eq!(recorded[0].tool_choice, ToolChoice::Auto);
             assert!(recorded[0].json_mode);
         }
+    }
+
+    #[tokio::test]
+    async fn stops_tool_turns_and_forces_synthesis_when_token_budget_reached() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "pub fn demo() {}\n").unwrap();
+        let scope = sample_scope();
+        let dismissals = DismissalStore::default();
+
+        // Token budget reached on turn 1 out of 4 allowed tool turns -> forces immediate synthesis on turn 2.
+        let token_provider = RecordingProvider::new(vec![
+            tool_call_response(
+                "Reading lib.rs",
+                "tu_1",
+                "read_file",
+                json!({ "path": "lib.rs" }),
+                9_000,
+                1_500,
+            ),
+            text_response(
+                r#"{"candidates": []}"#,
+                Some(TokenUsage {
+                    input_tokens: 10_000,
+                    output_tokens: 400,
+                    thoughts_tokens: 200,
+                    cached_input_tokens: 8_000,
+                }),
+            ),
+        ]);
+
+        let mut token_params = test_scout_params(dir.path(), &scope, &dismissals, true, 4);
+        token_params.budget = ScanBudget {
+            max_total_tokens: Some(10_000),
+            max_cost_usd: None,
+        };
+        let token_res = run_scout(&token_provider, &token_params).await.unwrap();
+        assert_eq!(
+            token_res.budget_breach,
+            Some(BudgetBreach::MaxTokens {
+                used: 10_500,
+                limit: 10_000,
+            })
+        );
+        assert_eq!(token_res.usage.thoughts_tokens, 200);
+        assert_eq!(token_res.usage.cached_input_tokens, 8_000);
+
+        let reqs = token_provider.recorded_requests();
+        assert_eq!(reqs.len(), 2, "must stop tool loop after turn 1");
+        assert_eq!(reqs[0].tool_choice, ToolChoice::Auto);
+        assert_eq!(reqs[1].tool_choice, ToolChoice::None);
+        assert!(reqs[1].json_mode);
+        assert!(
+            reqs[1]
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Scan budget reached")
+        );
+    }
+
+    #[tokio::test]
+    async fn stops_tool_turns_and_forces_synthesis_when_cost_budget_reached() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "pub fn demo() {}\n").unwrap();
+        let scope = sample_scope();
+        let dismissals = DismissalStore::default();
+
+        // Cost budget reached on turn 1 using Gemini 4 Neon pricing ($3/M in, $15/M out).
+        let cost_provider = RecordingProvider::new(vec![
+            tool_call_response(
+                "Inspecting",
+                "tu_1",
+                "list_files",
+                json!({}),
+                50_000,
+                10_000,
+            ),
+            text_response(
+                r#"{"candidates": []}"#,
+                Some(TokenUsage {
+                    input_tokens: 55_000,
+                    output_tokens: 500,
+                    thoughts_tokens: 100,
+                    cached_input_tokens: 45_000,
+                }),
+            ),
+        ]);
+
+        let mut cost_params = test_scout_params(dir.path(), &scope, &dismissals, true, 4);
+        cost_params.pricing = Some(ModelPricing::new(3.0, 15.0, Some(0.15)));
+        cost_params.budget = ScanBudget {
+            max_total_tokens: None,
+            max_cost_usd: Some(0.25),
+        };
+        // Turn 1 cost = (50k * 3 + 10k * 15) / 1e6 = $0.30 >= $0.25
+        let cost_res = run_scout(&cost_provider, &cost_params).await.unwrap();
+        assert!(matches!(
+            cost_res.budget_breach,
+            Some(BudgetBreach::MaxCostUsd { used_usd, limit_usd })
+                if (used_usd - 0.30).abs() < 1e-9 && (limit_usd - 0.25).abs() < 1e-9
+        ));
+        assert_eq!(cost_provider.recorded_requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn preserves_accumulated_usage_and_cost_on_mid_loop_and_json_failures() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "pub fn demo() {}\n").unwrap();
+        let scope = sample_scope();
+        let dismissals = DismissalStore::default();
+        let pricing = ModelPricing::new(3.0, 15.0, Some(0.15));
+
+        // Turn 1 succeeds with tool call; Turn 2 fails (provider returns error, simulating timeout).
+        let timeout_provider = RecordingProvider::new(vec![CompletionResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tu_1".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": "lib.rs" }),
+                thought_signature: None,
+            }],
+            thinking_blocks: Vec::new(),
+            usage: Some(TokenUsage {
+                input_tokens: 40_000,
+                output_tokens: 4_000,
+                thoughts_tokens: 3_500,
+                cached_input_tokens: 10_000,
+            }),
+            finish_reason: Some("STOP".into()),
+        }]);
+
+        let mut params = test_scout_params(dir.path(), &scope, &dismissals, true, 4);
+        params.pricing = Some(pricing);
+        let err = run_scout(&timeout_provider, &params)
+            .await
+            .err()
+            .expect("turn 2 should fail");
+        let stage_err = err
+            .downcast_ref::<StageUsageError>()
+            .expect("error should carry StageUsageError telemetry");
+        assert_eq!(stage_err.stage, "scout");
+        assert_eq!(stage_err.turns_completed, 1);
+        assert_eq!(stage_err.usage.input_tokens, 40_000);
+        assert_eq!(stage_err.usage.output_tokens, 4_000);
+        assert_eq!(stage_err.usage.thoughts_tokens, 3_500);
+        assert_eq!(stage_err.usage.cached_input_tokens, 10_000);
+        // (30k * 3.0 + 10k * 0.15 + 4k * 15.0) / 1e6 = 0.09 + 0.0015 + 0.06 = 0.1515
+        let est = stage_err.estimated_cost_usd.expect("expected cost");
+        assert!((est - 0.1515).abs() < 1e-9, "unexpected cost: {est}");
+
+        // Invalid JSON on final response also preserves that turn's usage in StageUsageError.
+        let bad_json_provider = RecordingProvider::new(vec![text_response(
+            "{not valid json",
+            Some(TokenUsage {
+                input_tokens: 20_000,
+                output_tokens: 2_000,
+                thoughts_tokens: 1_800,
+                cached_input_tokens: 0,
+            }),
+        )]);
+        let mut json_params = test_scout_params(dir.path(), &scope, &dismissals, false, 0);
+        json_params.pricing = Some(pricing);
+        let json_err = run_scout(&bad_json_provider, &json_params)
+            .await
+            .err()
+            .expect("invalid JSON should fail");
+        let json_stage_err = json_err
+            .downcast_ref::<StageUsageError>()
+            .expect("JSON error should carry StageUsageError");
+        assert_eq!(json_stage_err.turns_completed, 1);
+        assert_eq!(json_stage_err.usage.total_tokens(), 22_000);
+        assert_eq!(json_stage_err.usage.thoughts_tokens, 1_800);
+        // (20k * 3.0 + 2k * 15.0) / 1e6 = 0.09
+        assert!((json_stage_err.estimated_cost_usd.unwrap() - 0.09).abs() < 1e-9);
     }
 }

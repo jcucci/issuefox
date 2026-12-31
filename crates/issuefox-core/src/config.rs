@@ -5,6 +5,8 @@ use std::str::FromStr;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::llm::gemini::is_default_thinking_model;
+
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -326,6 +328,12 @@ pub struct ProviderConfig {
     pub supports_tools_explicit: bool,
     pub timeout_secs: u64,
     pub max_context_chars: usize,
+    /// Optional per-scan cumulative token cap (input + output) before stopping tool exploration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<u64>,
+    /// Optional per-scan estimated USD cost cap before stopping tool exploration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
     /// Dynamic model catalog URL (defaults to https://models.dev/api.json)
     pub catalog_url: String,
     /// Optional override directory for the local `models.dev.json` cache (primarily for tests).
@@ -384,6 +392,8 @@ pub struct ScanOverrides {
     pub max_turns: Option<usize>,
     pub no_tools: bool,
     pub timeout_secs: Option<u64>,
+    pub max_total_tokens: Option<u64>,
+    pub max_cost_usd: Option<f64>,
     pub resolve_latest: bool,
     pub focus: Option<Vec<String>>,
     pub max_suggestions: Option<usize>,
@@ -484,11 +494,13 @@ impl Default for ProviderConfig {
             scorer_thinking_level: None,
             base_url: None,
             api_key_env: None,
-            max_tool_turns: 6,
+            max_tool_turns: 4,
             supports_tools: true,
             supports_tools_explicit: false,
-            timeout_secs: 120,
-            max_context_chars: 120_000,
+            timeout_secs: 180,
+            max_context_chars: 80_000,
+            max_total_tokens: None,
+            max_cost_usd: None,
             catalog_url: DEFAULT_CATALOG_URL.to_string(),
             catalog_cache_dir: None,
             resolve_latest: false,
@@ -581,6 +593,34 @@ struct PartialTrackerConfig {
     max_open_issues: Option<usize>,
 }
 
+fn deserialize_positive_u64<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<u64>::deserialize(deserializer)?;
+    if let Some(0) = val {
+        return Err(serde::de::Error::custom(
+            "value must be greater than 0 (omit the field to disable the limit)",
+        ));
+    }
+    Ok(val)
+}
+
+fn deserialize_positive_f64<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<f64>::deserialize(deserializer)?;
+    if let Some(v) = val
+        && (!v.is_finite() || v <= 0.0)
+    {
+        return Err(serde::de::Error::custom(
+            "value must be a finite number greater than 0 (omit the field to disable the limit)",
+        ));
+    }
+    Ok(val)
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct PartialProviderConfig {
     kind: Option<ProviderKind>,
@@ -594,6 +634,10 @@ struct PartialProviderConfig {
     supports_tools: Option<bool>,
     timeout_secs: Option<u64>,
     max_context_chars: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_positive_u64")]
+    max_total_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_positive_f64")]
+    max_cost_usd: Option<f64>,
     catalog_url: Option<String>,
     resolve_latest: Option<bool>,
 }
@@ -703,6 +747,12 @@ impl ProviderConfig {
         if let Some(v) = p.max_context_chars {
             self.max_context_chars = v;
         }
+        if let Some(v) = p.max_total_tokens {
+            self.max_total_tokens = Some(v);
+        }
+        if let Some(v) = p.max_cost_usd {
+            self.max_cost_usd = Some(v);
+        }
         if let Some(v) = p.catalog_url {
             self.catalog_url = v;
         }
@@ -746,6 +796,29 @@ impl ProviderConfig {
 
     pub fn resolved_scorer_thinking_level(&self) -> Option<ThinkingLevel> {
         self.scorer_thinking_level.or(self.thinking_level)
+    }
+
+    /// Effective Stage 1 (Scout) thinking level for `model`.
+    /// Honors explicit `thinking_level`; otherwise bounds default-thinking Gemini models to `Medium`
+    /// so they do not run unbounded deep reasoning on every tool turn.
+    pub fn effective_thinking_level(&self, model: &str) -> Option<ThinkingLevel> {
+        self.thinking_level.or_else(|| {
+            (self.kind.wire_protocol() == WireProtocol::Gemini && is_default_thinking_model(model))
+                .then_some(ThinkingLevel::Medium)
+        })
+    }
+
+    /// Effective Stage 2 (Skeptic/Scorer) thinking level for `model`.
+    /// Honors explicit `scorer_thinking_level` (or explicit `thinking_level`); otherwise bounds
+    /// default-thinking Gemini models to `Low`.
+    pub fn effective_scorer_thinking_level(&self, model: &str) -> Option<ThinkingLevel> {
+        self.scorer_thinking_level
+            .or(self.thinking_level)
+            .or_else(|| {
+                (self.kind.wire_protocol() == WireProtocol::Gemini
+                    && is_default_thinking_model(model))
+                .then_some(ThinkingLevel::Low)
+            })
     }
 
     pub fn wants_dynamic_latest(&self) -> bool {
@@ -834,6 +907,32 @@ impl Config {
                 )
             })?;
             self.provider.scorer_thinking_level = Some(level);
+        }
+        if let Some(tokens_str) = trimmed("ISSUEFOX_MAX_TOTAL_TOKENS") {
+            let tokens: u64 = tokens_str.parse().with_context(|| {
+                format!(
+                    "Invalid ISSUEFOX_MAX_TOTAL_TOKENS value '{tokens_str}': expected a positive integer"
+                )
+            })?;
+            if tokens == 0 {
+                anyhow::bail!(
+                    "Invalid ISSUEFOX_MAX_TOTAL_TOKENS value '0': must be greater than 0"
+                );
+            }
+            self.provider.max_total_tokens = Some(tokens);
+        }
+        if let Some(cost_str) = trimmed("ISSUEFOX_MAX_COST_USD") {
+            let cost: f64 = cost_str.parse().with_context(|| {
+                format!(
+                    "Invalid ISSUEFOX_MAX_COST_USD value '{cost_str}': expected a positive USD amount"
+                )
+            })?;
+            if !cost.is_finite() || cost <= 0.0 {
+                anyhow::bail!(
+                    "Invalid ISSUEFOX_MAX_COST_USD value '{cost_str}': must be a finite number greater than 0"
+                );
+            }
+            self.provider.max_cost_usd = Some(cost);
         }
         if let Some(kind_str) = trimmed("ISSUEFOX_TRACKER") {
             let kind = TrackerKind::from_str(&kind_str).with_context(|| {
@@ -1042,6 +1141,12 @@ impl Config {
         if let Some(timeout) = ov.timeout_secs {
             self.provider.timeout_secs = timeout;
         }
+        if let Some(max_tokens) = ov.max_total_tokens {
+            self.provider.max_total_tokens = Some(max_tokens);
+        }
+        if let Some(max_cost) = ov.max_cost_usd {
+            self.provider.max_cost_usd = Some(max_cost);
+        }
         if ov.resolve_latest {
             self.provider.resolve_latest = true;
         }
@@ -1094,14 +1199,16 @@ impl Config {
 kind = "antigravity"
 model = "gemini-4-neon"                # Or set "latest" to resolve dynamically via models.dev
 scorer_model = "gemini-4-hydrogen"     # Fast/calibrated Stage 2 Skeptic model
-# thinking_level = "high"              # Reasoning effort: off | low | medium | high (omitted when unset)
-# scorer_thinking_level = "low"        # Optional Stage 2 Skeptic override (defaults to thinking_level)
+# thinking_level = "medium"            # Reasoning effort: off | low | medium | high (Gemini reasoning models default to medium for Scout)
+# scorer_thinking_level = "low"        # Optional Stage 2 Skeptic override (Gemini reasoning models default to low when unset)
 # base_url = "http://localhost:11434/v1" # Override for Ollama, LM Studio, llama.cpp, vLLM, etc.
 # api_key_env = "GEMINI_API_KEY"       # Optional for local providers
-max_tool_turns = 6
+max_tool_turns = 4
 # supports_tools = true                # Auto-disabled if catalog reports no tool calling; uncomment to force
-timeout_secs = 120
-max_context_chars = 120000
+timeout_secs = 180
+max_context_chars = 80000
+# max_total_tokens = 150000            # Optional per-scan token budget guardrail
+# max_cost_usd = 0.50                  # Optional per-scan estimated USD cost guardrail
 resolve_latest = false                 # Set true to dynamically pick the newest model from models.dev
 
 [tracker]
@@ -1594,5 +1701,102 @@ repo = "octo/legacy-repo"
         assert!(cfg.provider.thinking_level.is_none());
         assert!(cfg.provider.scorer_thinking_level.is_none());
         assert_eq!(cfg.tracker.kind, TrackerKind::Github);
+    }
+
+    #[test]
+    fn bounds_default_thinking_and_turn_defaults_for_gemini_reasoning_models() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.provider.max_tool_turns, 4);
+        assert_eq!(default_cfg.provider.timeout_secs, 180);
+        assert_eq!(default_cfg.provider.max_context_chars, 80_000);
+        assert_eq!(default_cfg.provider.max_total_tokens, None);
+        assert_eq!(default_cfg.provider.max_cost_usd, None);
+
+        assert_eq!(
+            default_cfg
+                .provider
+                .effective_thinking_level("gemini-4-neon"),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(
+            default_cfg
+                .provider
+                .effective_scorer_thinking_level("gemini-4-hydrogen"),
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            default_cfg
+                .provider
+                .effective_thinking_level("gemini-2.0-flash"),
+            None
+        );
+        let ollama = ProviderConfig {
+            kind: ProviderKind::Ollama,
+            ..ProviderConfig::default()
+        };
+        assert_eq!(ollama.effective_thinking_level("qwen2.5-coder:14b"), None);
+        assert_eq!(
+            ollama.effective_scorer_thinking_level("qwen2.5-coder:14b"),
+            None
+        );
+
+        let explicit = ProviderConfig {
+            kind: ProviderKind::Antigravity,
+            thinking_level: Some(ThinkingLevel::High),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            explicit.effective_thinking_level("gemini-4-neon"),
+            Some(ThinkingLevel::High)
+        );
+        assert_eq!(
+            explicit.effective_scorer_thinking_level("gemini-4-hydrogen"),
+            Some(ThinkingLevel::High)
+        );
+    }
+
+    #[test]
+    fn parses_and_validates_budget_guard_config_and_env_overrides() {
+        let budgeted: Config = toml::from_str(
+            r#"
+[provider]
+max_total_tokens = 120000
+max_cost_usd = 0.75
+"#,
+        )
+        .unwrap();
+        assert_eq!(budgeted.provider.max_total_tokens, Some(120_000));
+        assert_eq!(budgeted.provider.max_cost_usd, Some(0.75));
+
+        assert!(toml::from_str::<Config>("[provider]\nmax_total_tokens = 0\n").is_err());
+        assert!(toml::from_str::<Config>("[provider]\nmax_cost_usd = 0.0\n").is_err());
+        assert!(toml::from_str::<Config>("[provider]\nmax_cost_usd = -0.25\n").is_err());
+
+        let mut env_cfg = Config::default();
+        let env = std::collections::HashMap::from([
+            ("ISSUEFOX_MAX_TOTAL_TOKENS".to_string(), "95000".to_string()),
+            ("ISSUEFOX_MAX_COST_USD".to_string(), "0.40".to_string()),
+        ]);
+        env_cfg
+            .apply_env_overrides(|key| env.get(key).cloned())
+            .unwrap();
+        assert_eq!(env_cfg.provider.max_total_tokens, Some(95_000));
+        assert_eq!(env_cfg.provider.max_cost_usd, Some(0.40));
+
+        for (k, v) in [
+            ("ISSUEFOX_MAX_TOTAL_TOKENS", "0"),
+            ("ISSUEFOX_MAX_TOTAL_TOKENS", "abc"),
+            ("ISSUEFOX_MAX_COST_USD", "0"),
+            ("ISSUEFOX_MAX_COST_USD", "-1.5"),
+            ("ISSUEFOX_MAX_COST_USD", "NaN"),
+        ] {
+            let mut bad = Config::default();
+            let bad_env = std::collections::HashMap::from([(k.to_string(), v.to_string())]);
+            assert!(
+                bad.apply_env_overrides(|key| bad_env.get(key).cloned())
+                    .is_err(),
+                "expected {k}={v} to fail"
+            );
+        }
     }
 }

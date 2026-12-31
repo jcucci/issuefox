@@ -8,7 +8,7 @@ use inquire::{InquireError, Select, Text};
 use owo_colors::OwoColorize;
 use tempfile::Builder;
 
-use issuefox_core::ci::{ScanReport, format_cost_usd, format_token_count};
+use issuefox_core::ci::{ScanReport, format_cost_usd, format_token_usage_summary};
 use issuefox_core::scoring::{
     Quadrant, ScoredSuggestion, build_issue_labels, render_issue_body, render_issue_comment_body,
 };
@@ -237,14 +237,15 @@ pub fn render_tty_report(report: &ScanReport) {
         println!(
             "{}",
             format!(
-                "Tokens: {} in / {} out ({} total){}",
-                format_token_count(report.token_usage.input_tokens),
-                format_token_count(report.token_usage.output_tokens),
-                format_token_count(report.token_usage.total_tokens()),
+                "Tokens: {}{}",
+                format_token_usage_summary(report.token_usage),
                 cost_part
             )
             .dimmed()
         );
+    }
+    if let Some(ref note) = report.budget_guard_note {
+        println!("{}", format!("Budget guard: {note}").yellow());
     }
 }
 

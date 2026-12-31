@@ -33,6 +33,8 @@ pub struct ScanReport {
     pub token_usage: TokenUsage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_guard_note: Option<String>,
 }
 
 pub fn format_token_count(n: u64) -> String {
@@ -45,6 +47,34 @@ pub fn format_token_count(n: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Formats token usage with optional cached-input and thinking-token breakdowns when non-zero.
+pub fn format_token_usage_summary(usage: TokenUsage) -> String {
+    let input_part = if usage.cached_input_tokens > 0 {
+        format!(
+            "{} input ({} cached)",
+            format_token_count(usage.input_tokens),
+            format_token_count(usage.cached_input_tokens)
+        )
+    } else {
+        format!("{} input", format_token_count(usage.input_tokens))
+    };
+
+    let output_part = if usage.thoughts_tokens > 0 {
+        format!(
+            "{} output ({} thinking)",
+            format_token_count(usage.output_tokens),
+            format_token_count(usage.thoughts_tokens)
+        )
+    } else {
+        format!("{} output", format_token_count(usage.output_tokens))
+    };
+
+    format!(
+        "{input_part} / {output_part} ({} total)",
+        format_token_count(usage.total_tokens())
+    )
 }
 
 pub fn format_cost_usd(cost: f64) -> String {
@@ -156,10 +186,8 @@ pub fn render_markdown(report: &ScanReport) -> String {
     ));
     if !report.token_usage.is_empty() {
         out.push_str(&format!(
-            "- **Token usage:** {} input / {} output ({} total)\n",
-            format_token_count(report.token_usage.input_tokens),
-            format_token_count(report.token_usage.output_tokens),
-            format_token_count(report.token_usage.total_tokens()),
+            "- **Token usage:** {}\n",
+            format_token_usage_summary(report.token_usage),
         ));
     }
     if let Some(cost) = report.estimated_cost_usd {
@@ -167,6 +195,9 @@ pub fn render_markdown(report: &ScanReport) -> String {
             "- **Estimated cost:** {}\n",
             format_cost_usd(cost)
         ));
+    }
+    if let Some(ref note) = report.budget_guard_note {
+        out.push_str(&format!("- **Budget guard:** {note}\n"));
     }
     out.push('\n');
 
@@ -547,19 +578,33 @@ mod tests {
             token_usage: TokenUsage {
                 input_tokens: 12_500,
                 output_tokens: 1_250,
+                thoughts_tokens: 800,
+                cached_input_tokens: 6_000,
             },
             estimated_cost_usd: Some(0.0425),
+            budget_guard_note: Some(
+                "Stopped tool exploration early (token budget 10,000 reached)".into(),
+            ),
         };
 
         let md = render_markdown(&report);
-        assert!(md.contains("**Token usage:** 12,500 input / 1,250 output (13,750 total)"));
+        assert!(md.contains(
+            "**Token usage:** 12,500 input (6,000 cached) / 1,250 output (800 thinking) (13,750 total)"
+        ));
         assert!(md.contains("**Estimated cost:** $0.0425"));
+        assert!(md.contains("**Budget guard:** Stopped tool exploration early"));
 
         let json_str = render_json(&report).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed["token_usage"]["input_tokens"], 12_500);
         assert_eq!(parsed["token_usage"]["output_tokens"], 1_250);
+        assert_eq!(parsed["token_usage"]["thoughts_tokens"], 800);
+        assert_eq!(parsed["token_usage"]["cached_input_tokens"], 6_000);
         assert_eq!(parsed["estimated_cost_usd"], 0.0425);
+        assert_eq!(
+            parsed["budget_guard_note"],
+            "Stopped tool exploration early (token budget 10,000 reached)"
+        );
     }
 
     #[test]
@@ -584,6 +629,7 @@ mod tests {
             capped_by_max_create: 0,
             token_usage: TokenUsage::default(),
             estimated_cost_usd: None,
+            budget_guard_note: None,
         };
 
         let md = render_pr_comment(&report);
@@ -613,6 +659,7 @@ mod tests {
             capped_by_max_create: 0,
             token_usage: TokenUsage::default(),
             estimated_cost_usd: None,
+            budget_guard_note: None,
         };
 
         let md = render_pr_comment(&report);
@@ -635,6 +682,7 @@ mod tests {
             capped_by_max_create: 0,
             token_usage: TokenUsage::default(),
             estimated_cost_usd: None,
+            budget_guard_note: None,
         };
         let tracker = FakeTracker::new();
 
@@ -679,6 +727,7 @@ mod tests {
             capped_by_max_create: 0,
             token_usage: TokenUsage::default(),
             estimated_cost_usd: None,
+            budget_guard_note: None,
         };
 
         let md = render_pr_comment(&report);
