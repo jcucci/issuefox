@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use ignore::WalkBuilder;
+use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::git::{is_secret_path, redact_secrets, truncate_str};
@@ -162,8 +165,9 @@ impl<'a> RepoToolbox<'a> {
             .unwrap_or_else(|| start.saturating_add(120))
             .min(start.saturating_add(200));
 
-        let text = redact_secrets(&String::from_utf8_lossy(&bytes));
-        let lines: Vec<&str> = text.lines().collect();
+        let raw = String::from_utf8_lossy(&bytes);
+        let pem_redacted = redact_pem_private_keys_preserving_lines(&raw, REDACTED_PRIVATE_KEY);
+        let lines: Vec<&str> = pem_redacted.lines().collect();
         if start > lines.len() {
             return format!(
                 "File '{rel}' has {} lines; start_line {start} is out of range",
@@ -177,7 +181,8 @@ impl<'a> RepoToolbox<'a> {
             lines.len()
         );
         for (idx, line) in lines[start - 1..slice_end].iter().enumerate() {
-            out.push_str(&format!("{:>4} | {line}\n", start.saturating_add(idx)));
+            let clean = redact_secrets(line);
+            out.push_str(&format!("{:>4} | {clean}\n", start.saturating_add(idx)));
         }
         truncate_str(&out, READ_FILE_MAX_CHARS)
     }
@@ -215,19 +220,16 @@ impl<'a> RepoToolbox<'a> {
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
+            if !contains_ascii_case_insensitive(&text, &needle) {
+                continue;
+            }
             let rel = p
                 .strip_prefix(&self.repo_root)
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| p.to_string_lossy().into_owned());
 
-            for (idx, line) in text.lines().enumerate() {
-                if line.to_ascii_lowercase().contains(&needle) {
-                    let clean = redact_secrets(line.trim());
-                    matches.push(format!("{rel}:{}: {}", idx + 1, truncate_str(&clean, 160)));
-                    if matches.len() >= 30 {
-                        return matches.join("\n");
-                    }
-                }
+            if collect_file_matches(&rel, &text, &needle, &mut matches) {
+                return matches.join("\n");
             }
         }
 
@@ -307,6 +309,318 @@ impl<'a> RepoToolbox<'a> {
             truncate_str(&issue.body, 4_000)
         )
     }
+}
+
+const REDACTED_PRIVATE_KEY: &str = "[REDACTED_PRIVATE_KEY]";
+
+fn collect_file_matches(rel: &str, text: &str, needle: &str, matches: &mut Vec<String>) -> bool {
+    // Strip multi-line PEM spans to empty for matching so queries like "key" or "private" never
+    // match synthetic `[REDACTED_PRIVATE_KEY]` placeholder text on PEM body lines.
+    let pem_stripped = redact_pem_private_keys_preserving_lines(text, "");
+    let pem_redacted = redact_pem_private_keys_preserving_lines(text, REDACTED_PRIVATE_KEY);
+    for (idx, (match_line, display_line)) in pem_stripped
+        .split('\n')
+        .zip(pem_redacted.lines())
+        .enumerate()
+    {
+        let match_line = match_line.strip_suffix('\r').unwrap_or(match_line);
+        if !contains_ascii_case_insensitive(match_line, needle) {
+            continue;
+        }
+        let clean = redact_secrets(display_line.trim());
+        if !contains_ascii_case_insensitive(&clean, needle) {
+            continue;
+        }
+        matches.push(format!("{rel}:{}: {}", idx + 1, truncate_str(&clean, 160)));
+        if matches.len() >= 30 {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = h.len() - n.len();
+    let mut i = 0;
+    while i <= last_start {
+        let b = h[i];
+        if (b == first || b == first_upper)
+            && h[i + 1..i + n.len()]
+                .iter()
+                .zip(&n[1..])
+                .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Redacts multi-line PEM private key blocks while preserving exact physical line count and
+/// line endings. Single-line inline/escaped PEM blocks are left for per-line `redact_secrets`.
+fn redact_pem_private_keys_preserving_lines<'a>(input: &'a str, placeholder: &str) -> Cow<'a, str> {
+    if !input.contains("-----BEGIN ") {
+        return Cow::Borrowed(input);
+    }
+
+    static PEM_BEGIN_RE: OnceLock<Regex> = OnceLock::new();
+    let begin_re =
+        PEM_BEGIN_RE.get_or_init(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
+
+    let mut search_from = 0;
+    let mut copied_up_to = 0;
+    let mut out: Option<String> = None;
+
+    while let Some(m) = begin_re.find_at(input, search_from) {
+        let Some((block_end, allow_diff_prefix)) =
+            find_multiline_pem_end(input, m.start(), m.end())
+        else {
+            search_from = m.end();
+            continue;
+        };
+
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        buf.push_str(&input[copied_up_to..m.start()]);
+        push_line_preserving_pem_placeholder(
+            buf,
+            &input[m.start()..block_end],
+            allow_diff_prefix,
+            placeholder,
+        );
+        copied_up_to = block_end;
+        search_from = block_end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[copied_up_to..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+fn push_line_preserving_pem_placeholder(
+    buf: &mut String,
+    span: &str,
+    allow_diff_prefix: bool,
+    placeholder: &str,
+) {
+    let mut is_first = true;
+    for segment in span.split_inclusive('\n') {
+        let (content, line_ending) = split_line_ending(segment);
+        if is_first {
+            buf.push_str(placeholder);
+            is_first = false;
+        } else {
+            let prefix_len = preserved_pem_line_prefix_len(content, allow_diff_prefix);
+            buf.push_str(&content[..prefix_len]);
+            if !content[prefix_len..]
+                .trim_end_matches([' ', '\t'])
+                .is_empty()
+            {
+                buf.push_str(placeholder);
+            }
+        }
+        buf.push_str(line_ending);
+    }
+}
+
+fn split_line_ending(segment: &str) -> (&str, &str) {
+    if let Some(body) = segment.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = segment.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (segment, "")
+    }
+}
+
+fn find_multiline_pem_end(
+    input: &str,
+    begin_start: usize,
+    begin_end: usize,
+) -> Option<(usize, bool)> {
+    static PEM_END_RE: OnceLock<Regex> = OnceLock::new();
+    let pem_end_re =
+        PEM_END_RE.get_or_init(|| Regex::new(r"^-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
+
+    let rest = &input[begin_end..];
+    let (same_line_tail, next_line_rel) = match rest.find('\n') {
+        Some(nl) => (
+            rest[..nl].strip_suffix('\r').unwrap_or(&rest[..nl]),
+            Some(nl + 1),
+        ),
+        None => (rest, None),
+    };
+
+    // Single-line inline or `\n`-escaped PEM blocks never cross physical lines; leave them to
+    // per-line `redact_secrets`.
+    if !same_line_tail.trim_matches([' ', '\t']).is_empty() {
+        return None;
+    }
+
+    let line_start = input[..begin_start]
+        .rfind('\n')
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let line_prefix = &input[line_start..begin_start];
+    let allow_diff_prefix = line_prefix.starts_with(['+', '-'])
+        || (line_prefix.starts_with(' ') && is_in_unified_diff_hunk(input, line_start));
+
+    let Some(next_rel) = next_line_rel else {
+        return Some((begin_end, allow_diff_prefix));
+    };
+
+    let block_end = scan_multiline_pem_body(
+        input,
+        begin_end + next_rel,
+        begin_end,
+        allow_diff_prefix,
+        pem_end_re,
+    );
+    Some((block_end, allow_diff_prefix))
+}
+
+fn scan_multiline_pem_body(
+    input: &str,
+    mut pos: usize,
+    mut block_end: usize,
+    allow_diff_prefix: bool,
+    pem_end_re: &Regex,
+) -> usize {
+    let mut seen_body = false;
+
+    while pos < input.len() {
+        let (raw_line, line_content_end, next_pos) = split_next_line(input, pos);
+        let body_start_in_raw = preserved_pem_line_prefix_len(raw_line, allow_diff_prefix);
+        let trimmed_start = &raw_line[body_start_in_raw..];
+
+        if let Some(end_match) = pem_end_re.find(trimmed_start) {
+            return pos + body_start_in_raw + end_match.end();
+        }
+
+        let trimmed = trimmed_start.trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            // Defer advancing block_end so trailing blank lines are never swallowed.
+            pos = next_pos;
+            continue;
+        }
+        if !seen_body && is_pem_metadata_header(trimmed) {
+            block_end = line_content_end;
+            pos = next_pos;
+            continue;
+        }
+        if is_pem_base64_line(trimmed) {
+            seen_body = true;
+            block_end = line_content_end;
+            pos = next_pos;
+            continue;
+        }
+        break;
+    }
+
+    block_end
+}
+
+fn split_next_line(input: &str, pos: usize) -> (&str, usize, usize) {
+    let rem = &input[pos..];
+    match rem.find('\n') {
+        Some(nl) => {
+            let content_len = if nl > 0 && rem.as_bytes()[nl - 1] == b'\r' {
+                nl - 1
+            } else {
+                nl
+            };
+            (&rem[..content_len], pos + content_len, pos + nl + 1)
+        }
+        None => (rem, input.len(), input.len()),
+    }
+}
+
+fn preserved_pem_line_prefix_len(raw_line: &str, allow_diff_prefix: bool) -> usize {
+    let after_diff = strip_optional_diff_prefix_len(raw_line, allow_diff_prefix);
+    let rest = &raw_line[after_diff..];
+    let leading_ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    after_diff + leading_ws
+}
+
+fn strip_optional_diff_prefix_len(raw_line: &str, allow_diff_prefix: bool) -> usize {
+    if !allow_diff_prefix {
+        return 0;
+    }
+    let is_diff_minus = raw_line.starts_with('-')
+        && (!raw_line.starts_with("-----END ") || raw_line.starts_with("------END "));
+    usize::from(raw_line.starts_with(['+', ' ']) || is_diff_minus)
+}
+
+fn is_in_unified_diff_hunk(input: &str, line_start: usize) -> bool {
+    if line_start == 0 {
+        return false;
+    }
+    let before = input[..line_start].trim_end_matches('\n');
+    for raw in before.rsplit('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with("@@ ") {
+            return true;
+        }
+        if line.is_empty()
+            || line.starts_with([' ', '+', '-'])
+            || line.starts_with("\\ No newline at end of file")
+        {
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn is_pem_metadata_header(line: &str) -> bool {
+    let Some((name, _value)) = line.split_once(':') else {
+        return false;
+    };
+    const HEADERS: &[&str] = &[
+        "Proc-Type",
+        "DEK-Info",
+        "Content-Domain",
+        "Key-Info",
+        "MIC-Info",
+        "Originator-Certificate",
+        "Originator-ID-Asymmetric",
+        "Originator-ID-Symmetric",
+        "Issuer-Certificate",
+        "Recipient-ID-Asymmetric",
+        "Recipient-ID-Symmetric",
+    ];
+    HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+fn is_pem_base64_line(line: &str) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut pad = 0usize;
+    while pad < 2 && pad < bytes.len() && bytes[bytes.len() - 1 - pad] == b'=' {
+        pad += 1;
+    }
+    let core = &bytes[..bytes.len() - pad];
+    !core.is_empty()
+        && core
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        && core.iter().any(|b| b.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]
@@ -601,5 +915,187 @@ MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn
 
         let unknown_tool = toolbox.execute("drop_table", &json!({}));
         assert_eq!(unknown_tool, "Unknown tool: drop_table");
+    }
+
+    fn write_pem_and_secrets_fixture(dir: &Path) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/fixtures.rs"),
+            "\
+pub fn before_key() {}
+const RSA_KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF
+
+MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M
+bPxRfiCYEXAMPLEKEYDATA1234567890abcdef==
+-----END RSA PRIVATE KEY-----\";
+pub fn between_keys() {}
+const UNTERMINATED: &str = \"\\
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIPsecretBase64LineOne
+\";
+const ESCAPED: &str = \"-----BEGIN RSA PRIVATE KEY-----\\nEscapedPemBodyChunk12345==\\n-----END RSA PRIVATE KEY-----\";
+const AWS_SECRET_ACCESS_KEY: &str = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\";
+const GH_TOKEN: &str = \"ghp_1234567890abcdefghij123456\";
+const AUTH: &str = \"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig12345\";
+pub fn after_all_secrets() {}
+",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn search_code_redacts_multiline_pem_and_tokens_before_matching_and_preserves_line_numbers() {
+        let dir = tempdir().unwrap();
+        write_pem_and_secrets_fixture(dir.path());
+        let toolbox = RepoToolbox::new(dir.path(), &[]);
+
+        // Multi-line PEM base64 body lines, metadata headers, and markers must neither match nor leak.
+        for secret_query in [
+            "MIIEowIBAAKCAQEA",
+            "bPxRfiCYEXAMPLEKEYDATA",
+            "Proc-Type",
+            "DEK-Info",
+            "BEGIN RSA PRIVATE KEY",
+            "END RSA PRIVATE KEY",
+            "MHcCAQEEIPsecretBase64LineOne",
+            "EscapedPemBodyChunk12345",
+            "wJalrXUtnFEMI",
+            "ghp_1234567890",
+            "eyJhbGciOiJIUzI1NiJ9",
+        ] {
+            let res = toolbox.execute("search_code", &json!({ "query": secret_query }));
+            assert!(
+                res.contains("No matches found"),
+                "expected no match for secret query '{secret_query}', got: {res}"
+            );
+            assert!(!res.contains(secret_query) || res.starts_with("No matches found"));
+        }
+
+        // Non-secret code before, between, and after multi-line PEM blocks preserves exact 1-based line numbers.
+        assert_eq!(
+            toolbox.execute("search_code", &json!({ "query": "before_key" })),
+            "src/fixtures.rs:1: pub fn before_key() {}"
+        );
+        assert_eq!(
+            toolbox.execute("search_code", &json!({ "query": "between_keys" })),
+            "src/fixtures.rs:9: pub fn between_keys() {}"
+        );
+        assert_eq!(
+            toolbox.execute("search_code", &json!({ "query": "after_all_secrets" })),
+            "src/fixtures.rs:18: pub fn after_all_secrets() {}"
+        );
+
+        // Matching non-secret identifier on a line with a secret still returns redacted output at exact line number.
+        let aws_hit = toolbox.execute("search_code", &json!({ "query": "AWS_SECRET_ACCESS_KEY" }));
+        assert_eq!(
+            aws_hit,
+            "src/fixtures.rs:15: const AWS_SECRET_ACCESS_KEY: &str = \"[REDACTED_SECRET]\";"
+        );
+        assert!(!aws_hit.contains("wJalrXUtnFEMI"));
+    }
+
+    #[test]
+    fn search_code_avoids_matching_placeholder_words_on_redacted_pem_body_lines() {
+        let dir = tempdir().unwrap();
+        write_pem_and_secrets_fixture(dir.path());
+        let toolbox = RepoToolbox::new(dir.path(), &[]);
+
+        // Searching for a word present inside `[REDACTED_PRIVATE_KEY]` must not match redacted PEM body lines
+        // (including base64 body line 7 containing `EXAMPLEKEYDATA`), while still matching real code lines.
+        let key_hits = toolbox.execute("search_code", &json!({ "query": "key" }));
+        assert!(key_hits.contains("src/fixtures.rs:1: pub fn before_key() {}"));
+        assert!(
+            key_hits.contains("src/fixtures.rs:2: const RSA_KEY: &str = \"[REDACTED_PRIVATE_KEY]")
+        );
+        assert!(key_hits.contains("src/fixtures.rs:9: pub fn between_keys() {}"));
+        assert!(key_hits.contains("src/fixtures.rs:15: const AWS_SECRET_ACCESS_KEY:"));
+        for pem_body_line in [3, 4, 6, 7, 8, 11, 12] {
+            assert!(
+                !key_hits.contains(&format!("src/fixtures.rs:{pem_body_line}:")),
+                "query 'key' must not match PEM line {pem_body_line}, got:\n{key_hits}"
+            );
+        }
+
+        // Matching non-secret suffix after an END footer still redacts the footer on that line.
+        let end_suffix = toolbox.execute("search_code", &json!({ "query": "\";" }));
+        assert!(end_suffix.contains("src/fixtures.rs:8: [REDACTED_PRIVATE_KEY]\";"));
+        assert!(!end_suffix.contains("END RSA PRIVATE KEY"));
+    }
+
+    #[test]
+    fn read_file_preserves_line_numbers_across_multiline_pem_blocks() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pem_lines.rs"),
+            concat!(
+                "pub fn line_one() {}\r\n",
+                "const KEY_ONE: &str = \"-----BEGIN RSA PRIVATE KEY-----\r\n",
+                "Proc-Type: 4,ENCRYPTED\r\n",
+                "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\r\n",
+                "\r\n",
+                "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn\r\n",
+                "AQ==\r\n",
+                "-----END RSA PRIVATE KEY-----\";\r\n",
+                "pub fn line_nine() {}\r\n",
+                "-----BEGIN EC PRIVATE KEY-----\r\n",
+                "MHcCAQEEIPsecretBase64LineOne\r\n",
+                "-----END EC PRIVATE KEY-----\r\n",
+                "pub fn line_thirteen() {}\r\n",
+            ),
+        )
+        .unwrap();
+
+        let toolbox = RepoToolbox::new(dir.path(), &[]);
+
+        let full = toolbox.execute("read_file", &json!({ "path": "pem_lines.rs" }));
+        assert!(full.contains("File: pem_lines.rs (lines 1-13 of 13)"));
+        assert!(full.contains("   1 | pub fn line_one() {}"));
+        assert!(full.contains("   2 | const KEY_ONE: &str = \"[REDACTED_PRIVATE_KEY]"));
+        assert!(full.contains("   3 | [REDACTED_PRIVATE_KEY]"));
+        assert!(full.contains("   4 | [REDACTED_PRIVATE_KEY]"));
+        assert!(full.contains("   5 | \n"));
+        assert!(full.contains("   6 | [REDACTED_PRIVATE_KEY]"));
+        assert!(full.contains("   7 | [REDACTED_PRIVATE_KEY]"));
+        assert!(full.contains("   8 | [REDACTED_PRIVATE_KEY]\";"));
+        assert!(full.contains("   9 | pub fn line_nine() {}"));
+        assert!(full.contains("  10 | [REDACTED_PRIVATE_KEY]"));
+        assert!(full.contains("  11 | [REDACTED_PRIVATE_KEY]"));
+        assert!(full.contains("  12 | [REDACTED_PRIVATE_KEY]"));
+        assert!(full.contains("  13 | pub fn line_thirteen() {}"));
+        for leaked in [
+            "Proc-Type",
+            "DEK-Info",
+            "MIIEowIBAAKCAQEA",
+            "MHcCAQEEIPsecretBase64LineOne",
+            "BEGIN RSA PRIVATE KEY",
+            "END EC PRIVATE KEY",
+        ] {
+            assert!(!full.contains(leaked), "unexpectedly leaked '{leaked}'");
+        }
+
+        // Slicing into the middle of a multi-line PEM block still redacts and keeps exact line numbers.
+        let slice = toolbox.execute(
+            "read_file",
+            &json!({ "path": "pem_lines.rs", "start_line": 6, "end_line": 9 }),
+        );
+        assert!(slice.contains("File: pem_lines.rs (lines 6-9 of 13)"));
+        assert!(slice.contains("   6 | [REDACTED_PRIVATE_KEY]"));
+        assert!(slice.contains("   9 | pub fn line_nine() {}"));
+        assert!(!slice.contains("MIIEowIBAAKCAQEA"));
+
+        // Unterminated PEM block at EOF without trailing newline preserves total line count.
+        std::fs::write(
+            dir.path().join("eof_pem.txt"),
+            "header = 1\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn",
+        )
+        .unwrap();
+        let eof_res = toolbox.execute("read_file", &json!({ "path": "eof_pem.txt" }));
+        assert!(eof_res.contains("File: eof_pem.txt (lines 1-3 of 3)"));
+        assert!(eof_res.contains("   1 | header = 1"));
+        assert!(eof_res.contains("   2 | [REDACTED_PRIVATE_KEY]"));
+        assert!(eof_res.contains("   3 | [REDACTED_PRIVATE_KEY]"));
+        assert!(!eof_res.contains("MIIEowIBAAKCAQEA"));
     }
 }
