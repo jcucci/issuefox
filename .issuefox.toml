@@ -3,7 +3,13 @@
 
 [provider]
 kind = "antigravity"
-# Scout defaults to gemini-4-neon; Skeptic defaults to gemini-4-hydrogen (via GEMINI_API_KEY).
+model = "gemini-4-hydrogen"
+scorer_model = "gemini-4-hydrogen"
+thinking_level = "medium"
+scorer_thinking_level = "low"
+max_tool_turns = 3
+max_context_chars = 60000
+timeout_secs = 180
 
 [tracker]
 kind = "github"
