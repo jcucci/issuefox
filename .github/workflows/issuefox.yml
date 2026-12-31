@@ -3,7 +3,7 @@ name: IssueFox Follow-Up Scout
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, closed]
+    types: [closed]
   workflow_dispatch:
     inputs:
       range:
@@ -23,8 +23,8 @@ on:
         type: string
 
 concurrency:
-  group: issuefox-${{ github.ref }}-${{ github.event.action == 'closed' && 'merged' || 'pr' }}
-  cancel-in-progress: ${{ github.event.action != 'closed' }}
+  group: issuefox-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -33,11 +33,10 @@ permissions:
 
 jobs:
   issuefox:
-    name: IssueFox · ${{ github.event.action == 'closed' && 'merged follow-up scout' || (github.event_name == 'workflow_dispatch' && 'manual scout' || 'pr preview comment') }}
+    name: IssueFox · ${{ github.event_name == 'workflow_dispatch' && 'manual scout' || 'merged follow-up scout' }}
     if: >-
       (
         github.event_name == 'workflow_dispatch'
-        || github.event.action != 'closed'
         || github.event.pull_request.merged == true
       )
       && !endsWith(github.actor, '[bot]')
@@ -233,12 +232,6 @@ jobs:
             if [ -n "${INPUT_PR_NUMBER}" ]; then
               scan_args+=(--pr-comment "${INPUT_PR_NUMBER}")
             fi
-          elif [ "${EVENT_ACTION}" = "closed" ] && [ "${PR_MERGED}" = "true" ]; then
-            # Merged PR: auto-create high-scoring follow-up issues per .issuefox.toml [ci].
-            :
-          else
-            # Open PR: post/update collapsible summary comment without creating issues yet.
-            scan_args+=(--dry-run --pr-comment "${PR_NUMBER}")
           fi
 
           issuefox "${scan_args[@]}" >> "$GITHUB_STEP_SUMMARY"
