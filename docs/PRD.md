@@ -323,13 +323,22 @@ jobs:
         with:
           fetch-depth: 0
       - name: Run issuefox
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
+          if ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          fi
+          merge_base="$(git merge-base "${PR_BASE_SHA}" "${PR_HEAD_SHA}")"
           issuefox scan \
             --ci \
-            --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" \
+            --range "${merge_base}..${PR_HEAD_SHA}" \
             --format md >> "$GITHUB_STEP_SUMMARY"
 ```
 

@@ -165,6 +165,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           INPUT_RANGE: ${{ inputs.range }}
@@ -174,7 +175,26 @@ jobs:
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             scan_range="${INPUT_RANGE:-HEAD~1..HEAD}"
           else
-            scan_range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            if [ -z "${PR_BASE_SHA}" ] || [ -z "${PR_HEAD_SHA}" ]; then
+              echo "Missing PR_BASE_SHA or PR_HEAD_SHA for pull_request event." >&2
+              exit 1
+            fi
+            if ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              if [ -n "${PR_NUMBER}" ]; then
+                git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head" || true
+              fi
+              if ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+                git fetch --no-tags origin "${PR_HEAD_SHA}"
+              fi
+            fi
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "${PR_BASE_SHA}"
+            fi
+            if ! merge_base="$(git merge-base "${PR_BASE_SHA}" "${PR_HEAD_SHA}")" || [ -z "${merge_base}" ]; then
+              echo "Failed to compute merge-base between ${PR_BASE_SHA} and ${PR_HEAD_SHA}." >&2
+              exit 1
+            fi
+            scan_range="${merge_base}..${PR_HEAD_SHA}"
           fi
           scan_args=(scan --ci --provider antigravity --range "${scan_range}" --format md)
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_DRY_RUN}" = "true" ]; then

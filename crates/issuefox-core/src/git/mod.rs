@@ -1928,6 +1928,62 @@ Config { api_key: resolved_key, timeout: 30 }";
     }
 
     #[test]
+    fn collects_merge_base_range_excluding_post_branch_base_commits() {
+        let dir = tempdir().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]).unwrap();
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(dir.path(), &["config", "user.name", "Test"]).unwrap();
+
+        std::fs::write(dir.path().join("base.rs"), "pub fn base() {}\n").unwrap();
+        run_git(dir.path(), &["add", "."]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "initial"]).unwrap();
+
+        // Branch off for a PR and add a feature commit.
+        run_git(dir.path(), &["checkout", "-b", "feat/pr"]).unwrap();
+        std::fs::write(dir.path().join("feature.rs"), "pub fn feature() {}\n").unwrap();
+        run_git(dir.path(), &["add", "."]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "add feature"]).unwrap();
+        let pr_head_sha = run_git(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Advance main after the PR branched off.
+        run_git(dir.path(), &["checkout", "main"]).unwrap();
+        std::fs::write(
+            dir.path().join("unrelated_on_main.rs"),
+            "pub fn unrelated() {}\n",
+        )
+        .unwrap();
+        run_git(dir.path(), &["add", "."]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "unrelated main commit"]).unwrap();
+        let pr_base_sha = run_git(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let merge_base = run_git(dir.path(), &["merge-base", &pr_base_sha, &pr_head_sha])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let scope = collect_scope(
+            dir.path(),
+            ScopeSelection::Range(format!("{merge_base}..{pr_head_sha}")),
+            &[],
+            &[],
+            50_000,
+        )
+        .unwrap();
+
+        assert_eq!(scope.changed_files, vec!["feature.rs"]);
+        assert_eq!(scope.commit_log.len(), 1);
+        assert!(scope.commit_log[0].contains("add feature"));
+        assert!(scope.diff_text.contains("pub fn feature"));
+        assert!(!scope.diff_text.contains("unrelated_on_main"));
+    }
+
+    #[test]
     fn clamps_code_scope_to_smaller_budget() {
         let mut scope = CodeScope {
             label: "test".into(),
