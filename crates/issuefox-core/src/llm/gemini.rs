@@ -12,7 +12,8 @@ use tracing::warn;
 
 use crate::config::ThinkingLevel;
 use crate::llm::{
-    CompletionRequest, CompletionResponse, LlmProvider, Role, TokenUsage, ToolCall, send_with_retry,
+    CompletionRequest, CompletionResponse, LlmProvider, Role, TokenUsage, ToolCall, ToolChoice,
+    send_with_retry,
 };
 
 const GEMINI_REASONING_MAX_OUTPUT_CAP: u32 = 65_536;
@@ -286,6 +287,9 @@ impl GeminiProvider {
             "temperature": req.temperature,
             "maxOutputTokens": max_output_tokens,
         });
+        // Gemini rejects `responseMimeType: "application/json"` whenever `tools` are present
+        // (even with `functionCallingConfig.mode = "NONE"`), so only set JSON MIME mode when
+        // no tools are attached.
         if req.json_mode && req.tools.is_empty() {
             gen_config["responseMimeType"] = json!("application/json");
         }
@@ -335,6 +339,13 @@ impl GeminiProvider {
                 })
                 .collect();
             payload["tools"] = json!([{ "functionDeclarations": decls }]);
+            if req.tool_choice == ToolChoice::None {
+                payload["toolConfig"] = json!({
+                    "functionCallingConfig": {
+                        "mode": "NONE",
+                    }
+                });
+            }
         }
 
         payload
@@ -608,6 +619,7 @@ mod tests {
                 model: "gemini-4-neon".into(),
                 messages: vec![Message::user("list src")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.1,
                 max_tokens: 1024,
                 json_mode: false,
@@ -680,6 +692,7 @@ mod tests {
                 model: "gemini-4-neon".into(),
                 messages: vec![Message::user("hello")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.1,
                 max_tokens: 256,
                 json_mode: false,
@@ -705,6 +718,7 @@ mod tests {
             model: model.into(),
             messages: vec![Message::user("inspect")],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.2,
             max_tokens: 2048,
             json_mode: false,
@@ -780,6 +794,7 @@ mod tests {
                 model: "gemini-4-neon".into(),
                 messages: vec![Message::user("scout")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.25,
                 max_tokens: 4096,
                 json_mode: false,
@@ -804,6 +819,7 @@ mod tests {
                 Message::tool_result("gemini_call_1", "read_file", "pub fn ok() {}"),
             ],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.25,
             max_tokens: 4096,
             json_mode: false,
@@ -862,6 +878,7 @@ mod tests {
                 model: "gemini-4-neon".into(),
                 messages: vec![Message::user("scout")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.25,
                 max_tokens: 4096,
                 json_mode: true,
@@ -876,6 +893,7 @@ mod tests {
                 model: "gemini-2.0-flash".into(),
                 messages: vec![Message::user("scout")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.25,
                 max_tokens: 4096,
                 json_mode: true,
@@ -890,6 +908,7 @@ mod tests {
             model: "gemma-3-27b-it".into(),
             messages: vec![Message::user("scout")],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.25,
             max_tokens: 4096,
             json_mode: false,
@@ -902,6 +921,7 @@ mod tests {
             model: "gemini-4-neon".into(),
             messages: vec![Message::user("scout")],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.25,
             max_tokens: 65_536,
             json_mode: false,
@@ -959,6 +979,7 @@ mod tests {
             model: "gemini-4-neon".into(),
             messages: vec![Message::user("scout")],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.25,
             max_tokens: 4096,
             json_mode: false,
@@ -1010,6 +1031,7 @@ mod tests {
                 model: "gemini-2.0-flash".into(),
                 messages: vec![Message::user("scout")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.2,
                 max_tokens: 4096,
                 json_mode: false,
@@ -1038,6 +1060,7 @@ mod tests {
             model: model.into(),
             messages: vec![Message::user("scout")],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.25,
             max_tokens: 4096,
             json_mode: true,
@@ -1219,6 +1242,7 @@ mod tests {
                 Message::user("Tool budget reached. Now return ONLY the final JSON object."),
             ],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.25,
             max_tokens: 4096,
             json_mode: true,
@@ -1264,6 +1288,7 @@ mod tests {
             model: "gemini-4-neon".into(),
             messages: vec![Message::user("first part"), Message::user("second part")],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.2,
             max_tokens: 1024,
             json_mode: false,
@@ -1279,6 +1304,87 @@ mod tests {
                 { "text": "first part" },
                 { "text": "second part" },
             ])
+        );
+    }
+
+    #[test]
+    fn emits_tool_config_none_with_tools_and_preserves_json_mode_appropriately() {
+        use crate::llm::ToolSpec;
+
+        let provider = GeminiProvider::new("https://example.test", "gkey".into(), 30).unwrap();
+        let tool = ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+        };
+
+        // ToolChoice::None with non-empty tools emits tools + toolConfig NONE and omits responseMimeType
+        let none_payload = provider.build_payload(&CompletionRequest {
+            model: "gemini-4-neon".into(),
+            messages: vec![Message::user("final turn")],
+            tools: vec![tool.clone()],
+            tool_choice: ToolChoice::None,
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: true,
+            thinking_level: None,
+        });
+        assert_eq!(
+            none_payload["tools"][0]["functionDeclarations"][0]["name"],
+            "read_file"
+        );
+        assert_eq!(
+            none_payload["toolConfig"],
+            json!({
+                "functionCallingConfig": {
+                    "mode": "NONE",
+                }
+            })
+        );
+        assert!(
+            none_payload["generationConfig"]
+                .get("responseMimeType")
+                .is_none()
+        );
+
+        // ToolChoice::Auto with non-empty tools emits tools without toolConfig or responseMimeType
+        let auto_payload = provider.build_payload(&CompletionRequest {
+            model: "gemini-4-neon".into(),
+            messages: vec![Message::user("first turn")],
+            tools: vec![tool],
+            tool_choice: ToolChoice::Auto,
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: false,
+            thinking_level: None,
+        });
+        assert_eq!(
+            auto_payload["tools"][0]["functionDeclarations"][0]["name"],
+            "read_file"
+        );
+        assert!(auto_payload.get("toolConfig").is_none());
+        assert!(
+            auto_payload["generationConfig"]
+                .get("responseMimeType")
+                .is_none()
+        );
+
+        // Empty tools with json_mode preserves responseMimeType and omits tools/toolConfig
+        let empty_payload = provider.build_payload(&CompletionRequest {
+            model: "gemini-4-neon".into(),
+            messages: vec![Message::user("json only")],
+            tools: vec![],
+            tool_choice: ToolChoice::None,
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: true,
+            thinking_level: None,
+        });
+        assert!(empty_payload.get("tools").is_none());
+        assert!(empty_payload.get("toolConfig").is_none());
+        assert_eq!(
+            empty_payload["generationConfig"]["responseMimeType"],
+            json!("application/json")
         );
     }
 }
