@@ -1016,7 +1016,7 @@ fn find_escaped_newline_pem_end(
                 pos += next_pos_rel;
                 continue;
             }
-            if is_pem_base64_line(trimmed) {
+            if is_pem_base64_segment(trimmed, true) {
                 seen_body = true;
                 block_end = begin_end + pos + seg_end_rel;
                 pos += next_pos_rel;
@@ -1044,20 +1044,22 @@ fn match_escaped_pem_terminal_segment(trimmed_start: &str, seen_body: bool) -> O
         return Some(final_candidate.len());
     }
 
-    let b64_len = trimmed_start
-        .bytes()
-        .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-        .count();
+    let b64_len = scan_pem_base64_prefix_len(trimmed_start, true);
     if b64_len == 0 {
         return None;
     }
 
     let candidate = &trimmed_start[..b64_len];
     let after_b64 = trimmed_start[b64_len..].trim_start_matches([' ', '\t']);
-    let terminated_cleanly = after_b64.is_empty() || after_b64.starts_with(['"', '\'', '`']);
+    let terminated_cleanly = after_b64.is_empty()
+        || after_b64.starts_with(['"', '\'', '`'])
+        || after_b64.starts_with(r#"\""#)
+        || after_b64.starts_with("...")
+        || after_b64 == r"\";
     let looks_like_key_chunk =
         seen_body || candidate.len() >= 8 || !candidate.bytes().all(|b| b.is_ascii_lowercase());
-    (terminated_cleanly && looks_like_key_chunk && is_pem_base64_line(candidate)).then_some(b64_len)
+    (terminated_cleanly && looks_like_key_chunk && is_pem_base64_segment(candidate, true))
+        .then_some(b64_len)
 }
 
 fn strip_escaped_newline_prefix(s: &str) -> Option<&str> {
@@ -1086,13 +1088,23 @@ fn find_inline_pem_end(
     begin_end: usize,
     pem_end_re: &Regex,
 ) -> Option<usize> {
-    let trimmed_start = same_line_tail.trim_start_matches([' ', '\t']);
-    let leading_ws = same_line_tail.len() - trimmed_start.len();
+    let leading_ws = leading_inline_ws_len(same_line_tail);
+    let trimmed_start = &same_line_tail[leading_ws..];
 
     if let Some(end_match) = pem_end_re.find(trimmed_start) {
         return Some(begin_end + leading_ws + end_match.end());
     }
 
+    find_terminated_inline_pem_end(trimmed_start, leading_ws, begin_end, pem_end_re)
+        .or_else(|| find_unterminated_inline_pem_end(trimmed_start, leading_ws, begin_end))
+}
+
+fn find_terminated_inline_pem_end(
+    trimmed_start: &str,
+    leading_ws: usize,
+    begin_end: usize,
+    pem_end_re: &Regex,
+) -> Option<usize> {
     let footer_rel = trimmed_start.find("-----END ")?;
     let end_match = pem_end_re.find(&trimmed_start[footer_rel..])?;
     let between = trimmed_start[..footer_rel].trim_end_matches([' ', '\t']);
@@ -1103,7 +1115,7 @@ fn find_inline_pem_end(
         .split([' ', '\t'])
         .filter(|segment| !segment.is_empty())
     {
-        if !is_pem_base64_line(tok) {
+        if !is_pem_base64_segment(tok, true) {
             return None;
         }
         saw_token = true;
@@ -1123,6 +1135,107 @@ fn find_inline_pem_end(
     }
 
     Some(begin_end + leading_ws + footer_rel + end_match.end())
+}
+
+fn find_unterminated_inline_pem_end(
+    trimmed_start: &str,
+    leading_ws: usize,
+    begin_end: usize,
+) -> Option<usize> {
+    let mut pos = 0usize;
+    let mut consumed_end = 0usize;
+
+    loop {
+        let rem = &trimmed_start[pos..];
+        let chunk_len = scan_pem_base64_prefix_len(rem, true);
+        if chunk_len == 0 {
+            break;
+        }
+
+        let chunk = &rem[..chunk_len];
+        let after = &rem[chunk_len..];
+        if !is_pem_base64_segment(chunk, true) || !is_inline_pem_chunk_boundary(after) {
+            break;
+        }
+
+        if !accepts_unterminated_inline_chunk(chunk, after, consumed_end == 0, leading_ws == 0) {
+            break;
+        }
+
+        consumed_end = pos + chunk_len;
+        if chunk.ends_with('=') {
+            break;
+        }
+
+        let ws_len = leading_inline_ws_len(after);
+        if ws_len == 0 {
+            break;
+        }
+        pos = consumed_end + ws_len;
+    }
+
+    (consumed_end > 0).then_some(begin_end + leading_ws + consumed_end)
+}
+
+fn accepts_unterminated_inline_chunk(
+    chunk: &str,
+    after: &str,
+    is_first: bool,
+    compact_start: bool,
+) -> bool {
+    if is_first {
+        if compact_start {
+            return chunk.len() >= 4 || !chunk.bytes().all(|b| b.is_ascii_lowercase());
+        }
+        return looks_like_strong_pem_chunk(chunk);
+    }
+    looks_like_strong_pem_chunk(chunk) || is_terminal_inline_pem_tail(after)
+}
+
+fn leading_inline_ws_len(s: &str) -> usize {
+    s.len() - s.trim_start_matches([' ', '\t']).len()
+}
+
+fn is_inline_pem_chunk_boundary(after: &str) -> bool {
+    let bytes = after.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return true;
+    };
+    if first.is_ascii_alphanumeric() || matches!(first, b'_' | b':' | b'=' | b'+' | b'/') {
+        return false;
+    }
+    if first == b'\\' && bytes.get(1) == Some(&b'/') {
+        return false;
+    }
+    if matches!(first, b'-' | b'.') {
+        return !bytes.get(1).is_some_and(|b| b.is_ascii_alphanumeric());
+    }
+    true
+}
+
+fn is_terminal_inline_pem_tail(after: &str) -> bool {
+    let trimmed = after.trim_start_matches([' ', '\t']);
+    trimmed.is_empty()
+        || trimmed.starts_with(['"', '\'', '`', ',', ';', ')', ']', '}', '#', '\\'])
+        || trimmed.starts_with("...")
+        || trimmed.starts_with("--")
+}
+
+fn looks_like_strong_pem_chunk(chunk: &str) -> bool {
+    if chunk.len() >= 16 && !chunk.bytes().all(|b| b.is_ascii_lowercase() || b == b'/') {
+        return true;
+    }
+    if chunk.len() >= 4 && (chunk.contains('=') || chunk.contains(r"\/")) {
+        return true;
+    }
+    if chunk.len() < 8 {
+        return false;
+    }
+    let has_alpha = chunk.bytes().any(|b| b.is_ascii_alphabetic());
+    let has_digit = chunk.bytes().any(|b| b.is_ascii_digit());
+    let has_lower = chunk.bytes().any(|b| b.is_ascii_lowercase());
+    let has_internal_upper = chunk.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+    (has_alpha && has_digit) || (has_lower && has_internal_upper)
 }
 
 fn strip_optional_diff_prefix_len(raw_line: &str, allow_diff_prefix: bool) -> usize {
@@ -1154,7 +1267,34 @@ fn is_pem_metadata_header(line: &str) -> bool {
     HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h))
 }
 
+fn scan_pem_base64_prefix_len(s: &str, allow_escaped_slash: bool) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' {
+            i += 1;
+        } else if allow_escaped_slash && b == b'\\' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    if i == 0 {
+        return 0;
+    }
+    let mut pad = 0;
+    while pad < 2 && bytes.get(i + pad) == Some(&b'=') {
+        pad += 1;
+    }
+    i + pad
+}
+
 fn is_pem_base64_line(line: &str) -> bool {
+    is_pem_base64_segment(line, false)
+}
+
+fn is_pem_base64_segment(line: &str, allow_escaped_slash: bool) -> bool {
     if line.is_empty() {
         return false;
     }
@@ -1164,11 +1304,26 @@ fn is_pem_base64_line(line: &str) -> bool {
         pad += 1;
     }
     let core = &bytes[..bytes.len() - pad];
-    !core.is_empty()
-        && core
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-        && core.iter().any(|b| b.is_ascii_alphanumeric())
+    if core.is_empty() {
+        return false;
+    }
+
+    let mut i = 0;
+    let mut has_alnum = false;
+    while i < core.len() {
+        let b = core[i];
+        if b.is_ascii_alphanumeric() {
+            has_alnum = true;
+            i += 1;
+        } else if b == b'+' || b == b'/' {
+            i += 1;
+        } else if allow_escaped_slash && b == b'\\' && core.get(i + 1) == Some(&b'/') {
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    has_alnum
 }
 
 fn looks_like_bearer_token(token: &str) -> bool {
@@ -1895,6 +2050,131 @@ flattened=\"-----BEGIN PRIVATE KEY----- MIIEowIBAAKCAQEA bPxRfiCYEXAMPLEKEY== --
             redact_secrets(escaped_header_only),
             r#"assert!(s.contains("[REDACTED_PRIVATE_KEY]\n"));"#
         );
+    }
+
+    #[test]
+    fn pem_redaction_handles_unterminated_inline_pem_payloads() {
+        // Truncated compact and space-flattened inline PEMs, including secret-named assignments
+        // where `kv_re` would skip the value after `[REDACTED_PRIVATE_KEY]` is inserted.
+        let sample = "\
+secret_key = \"-----BEGIN PRIVATE KEY-----MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWy\"
+secret_key = \"-----BEGIN PRIVATE KEY----- MIIEowIBAAKCAQEA bPxRfiCYEXAMPLEKEY\"
+secret_key = \"-----BEGIN PRIVATE KEY----- MIIEowIBAAKCAQEA bPx\"
+key = '-----BEGIN RSA PRIVATE KEY-----MIIEowIBAAKCAQEA=='
+unquoted=-----BEGIN PRIVATE KEY-----MIIEowIBAAKCAQEA0Z3, other=1
+ellipsis=\"-----BEGIN PRIVATE KEY-----MIIEowIBAAKCAQEA0Z3... [truncated]\"
+half_footer=\"-----BEGIN PRIVATE KEY----- MIIEowIBAAKCAQEA bPxRfiCYEXAMPLEKEY== -----END PR\"
+multi={\"k1\": \"-----BEGIN PRIVATE KEY-----MIIEowIBAAKCAQEA\", \"k2\": \"-----BEGIN PRIVATE KEY-----MIIEow==-----END PRIVATE KEY-----\"}
+-----BEGIN EC PRIVATE KEY-----MHcCAQEEIPsecretBase64
+-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEA bPxRfiCYEXAMPLEKEY";
+
+        let clean = redact_secrets(sample);
+
+        assert!(clean.contains("secret_key = \"[REDACTED_PRIVATE_KEY]\""));
+        assert!(clean.contains("key = '[REDACTED_PRIVATE_KEY]'"));
+        assert!(clean.contains("unquoted=[REDACTED_PRIVATE_KEY], other=1"));
+        assert!(clean.contains("ellipsis=\"[REDACTED_PRIVATE_KEY]... [truncated]\""));
+        assert!(clean.contains("half_footer=\"[REDACTED_PRIVATE_KEY] -----END PR\""));
+        assert!(clean.contains(
+            "multi={\"k1\": \"[REDACTED_PRIVATE_KEY]\", \"k2\": \"[REDACTED_PRIVATE_KEY]\"}"
+        ));
+        assert!(clean.ends_with("\n[REDACTED_PRIVATE_KEY]\n[REDACTED_PRIVATE_KEY]"));
+
+        for leaked in [
+            "MIIEowIBAAKCAQEA",
+            "0Z3VS5JJcds3xfn",
+            "bPxRfiCYEXAMPLEKEY",
+            "bPx",
+            "MHcCAQEEIPsecretBase64",
+        ] {
+            assert!(
+                !clean.contains(leaked),
+                "expected '{leaked}' to be redacted in:\n{clean}"
+            );
+        }
+    }
+
+    #[test]
+    fn pem_redaction_handles_json_escaped_slash_base64_lines() {
+        // Complete RFC 8259 JSON key with `\/` escaped slashes (e.g., PHP json_encode).
+        let complete_json = r#"{"private_key": "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn\/ygWyF8PbnGy0AHB7M\nbPxRfiCY\/EXAMPLEKEYDATA==\n-----END RSA PRIVATE KEY-----", "client_email": "bot@example.com"}"#;
+        assert_eq!(
+            redact_secrets(complete_json),
+            r#"{"private_key": "[REDACTED_PRIVATE_KEY]", "client_email": "bot@example.com"}"#
+        );
+
+        // CRLF-escaped JSON key with consecutive `\/` sequences before padding.
+        let crlf_json = r#"{"private_key": "-----BEGIN EC PRIVATE KEY-----\r\nMHcCAQEE\/IPsecretBase64\/\/==\r\n-----END EC PRIVATE KEY-----"}"#;
+        assert_eq!(
+            redact_secrets(crlf_json),
+            r#"{"private_key": "[REDACTED_PRIVATE_KEY]"}"#
+        );
+
+        // Truncated JSON key with `\/` in the terminal segment (no END footer).
+        let truncated_terminal = r#"{"secret_key": "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn\/ygWyF8PbnGy0AHB7M"}"#;
+        assert_eq!(
+            redact_secrets(truncated_terminal),
+            r#"{"secret_key": "[REDACTED_PRIVATE_KEY]"}"#
+        );
+
+        // Minified JSON with multiple keys containing `\/` on both intermediate and terminal lines.
+        let minified_multi = r#"{"k1": "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\/IBAAKCAQEA\nbPxRfiCY\/EXAMPLEKEY", "k2": "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEE\/IPsecret\n-----END EC PRIVATE KEY-----"}"#;
+        assert_eq!(
+            redact_secrets(minified_multi),
+            r#"{"k1": "[REDACTED_PRIVATE_KEY]", "k2": "[REDACTED_PRIVATE_KEY]"}"#
+        );
+
+        // Inline compact and space-flattened JSON keys containing `\/`.
+        let inline_escaped_slash = r#"{"k1": "-----BEGIN PRIVATE KEY-----MIIEow\/IBAAKCAQEA", "k2": "-----BEGIN PRIVATE KEY----- MIIEow\/IBAAKCAQEA bPxRfiCY\/EXAMPLEKEY"}"#;
+        assert_eq!(
+            redact_secrets(inline_escaped_slash),
+            r#"{"k1": "[REDACTED_PRIVATE_KEY]", "k2": "[REDACTED_PRIVATE_KEY]"}"#
+        );
+
+        // Non-alphanumeric escaped slashes alone are not treated as base64 key material.
+        let slash_only = r#"{"note": "-----BEGIN PRIVATE KEY-----\n\/\/\/"}"#;
+        assert_eq!(
+            redact_secrets(slash_only),
+            r#"{"note": "[REDACTED_PRIVATE_KEY]\n\/\/\/"}"#
+        );
+
+        // Truncated mid-escape (e.g., `truncate_str` cutting between `\` and `/` or `n`).
+        let truncated_escape =
+            "-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn\\";
+        assert_eq!(redact_secrets(truncated_escape), "[REDACTED_PRIVATE_KEY]\\");
+    }
+
+    #[test]
+    fn pem_redaction_preserves_header_only_literals_and_prose_after_begin_marker() {
+        let sample = "\
+const HEADER_ONLY = \"-----BEGIN PRIVATE KEY-----\";
+// Replace -----BEGIN PRIVATE KEY----- with -----END PRIVATE KEY-----
+// Match -----BEGIN PRIVATE KEY----- up to -----END PRIVATE KEY-----
+// Keys start with -----BEGIN PRIVATE KEY----- and contain base64
+// Header -----BEGIN PRIVATE KEY----- followed by Base64 data
+// Strip -----BEGIN PRIVATE KEY----- from PEM
+// -----BEGIN PRIVATE KEY----- PEM header
+// -----BEGIN PRIVATE KEY----- PKCS8 private key
+// -----BEGIN PRIVATE KEY----- public/private key
+// -----BEGIN PRIVATE KEY----- configuration/default
+// -----BEGIN PRIVATE KEY----- MySecretKey_v2
+// -----BEGIN PRIVATE KEY----- Format: PKCS8";
+
+        let expected = "\
+const HEADER_ONLY = \"[REDACTED_PRIVATE_KEY]\";
+// Replace [REDACTED_PRIVATE_KEY] with -----END PRIVATE KEY-----
+// Match [REDACTED_PRIVATE_KEY] up to -----END PRIVATE KEY-----
+// Keys start with [REDACTED_PRIVATE_KEY] and contain base64
+// Header [REDACTED_PRIVATE_KEY] followed by Base64 data
+// Strip [REDACTED_PRIVATE_KEY] from PEM
+// [REDACTED_PRIVATE_KEY] PEM header
+// [REDACTED_PRIVATE_KEY] PKCS8 private key
+// [REDACTED_PRIVATE_KEY] public/private key
+// [REDACTED_PRIVATE_KEY] configuration/default
+// [REDACTED_PRIVATE_KEY] MySecretKey_v2
+// [REDACTED_PRIVATE_KEY] Format: PKCS8";
+
+        assert_eq!(redact_secrets(sample), expected);
     }
 
     #[test]
