@@ -1139,4 +1139,168 @@ mod tests {
         let expected: Vec<u64> = (1..=MAX_ISSUE_PAGES as u64).collect();
         assert_eq!(numbers, expected);
     }
+
+    #[tokio::test]
+    async fn fetch_issues_retries_403_with_retry_after_and_succeeds() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues"))
+            .and(query_param("state", "open"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string("You have exceeded a secondary rate limit"),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues"))
+            .and(query_param("state", "open"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![mock_issue_json(77)]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let issues = tracker
+            .fetch_issues(&FetchIssuesOptions {
+                include_closed_days: 0,
+                max_open_issues: 50,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 77);
+    }
+
+    #[tokio::test]
+    async fn create_issue_retries_403_with_retry_after_and_succeeds() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/octo/demo/issues"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string("You have exceeded a secondary rate limit"),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/octo/demo/issues"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "number": 88,
+                "html_url": "https://github.com/octo/demo/issues/88",
+                "title": "Retry secondary rate limit"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let created = tracker
+            .create_issue(&NewIssueRequest {
+                title: "Retry secondary rate limit".into(),
+                body: "Details".into(),
+                labels: vec!["bug".into()],
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(created.number, 88);
+        assert_eq!(created.html_url, "https://github.com/octo/demo/issues/88");
+    }
+
+    #[tokio::test]
+    async fn fetch_issues_does_not_retry_403_without_retry_after() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues"))
+            .and(query_param("state", "open"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let err = tracker
+            .fetch_issues(&FetchIssuesOptions {
+                include_closed_days: 0,
+                max_open_issues: 50,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("403"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_issue_does_not_retry_403_without_retry_after() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/octo/demo/issues"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Resource not accessible"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let err = tracker
+            .create_issue(&NewIssueRequest {
+                title: "No permission".into(),
+                body: "Details".into(),
+                labels: vec![],
+            })
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("403"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_issues_stops_retrying_403_with_retry_after_after_max_retries() {
+        use crate::tracker::TRACKER_MAX_RETRIES;
+
+        let server = MockServer::start().await;
+        let expected_attempts = u64::from(TRACKER_MAX_RETRIES) + 1;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues"))
+            .and(query_param("state", "open"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string("Secondary rate limit persisted"),
+            )
+            .expect(expected_attempts)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let err = tracker
+            .fetch_issues(&FetchIssuesOptions {
+                include_closed_days: 0,
+                max_open_issues: 50,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("403"), "{err}");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            expected_attempts as usize
+        );
+    }
 }

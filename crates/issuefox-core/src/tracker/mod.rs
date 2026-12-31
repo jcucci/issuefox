@@ -27,10 +27,12 @@ pub(crate) const MAX_COMMENT_PAGES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetryPolicy {
-    /// Safe for idempotent requests (GET, PUT, PATCH, GraphQL queries): retries 429 and 5xx.
+    /// Safe for idempotent requests (GET, PUT, PATCH, GraphQL queries): retries rate-limit
+    /// responses (429 and 403 with `Retry-After`) and 5xx.
     Idempotent,
-    /// Safe for non-idempotent writes (POST creates, GraphQL mutations): retries 429 only so
-    /// upstream 502/504 timeouts after commit cannot duplicate created issues or comments.
+    /// Safe for non-idempotent writes (POST creates, GraphQL mutations): retries rate-limit
+    /// responses (429 and 403 with `Retry-After`) only so upstream 502/504 timeouts after commit
+    /// cannot duplicate created issues or comments.
     RateLimitOnly,
 }
 
@@ -180,6 +182,15 @@ pub(crate) fn retry_delay(
     base_delay.saturating_mul(multiplier).min(max_delay)
 }
 
+fn is_retryable_response(status: StatusCode, headers: &HeaderMap, policy: RetryPolicy) -> bool {
+    let is_rate_limited = status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN && headers.contains_key(RETRY_AFTER));
+    match policy {
+        RetryPolicy::Idempotent => is_rate_limited || status.is_server_error(),
+        RetryPolicy::RateLimitOnly => is_rate_limited,
+    }
+}
+
 pub(crate) async fn send_with_retry<F>(
     tracker_name: &str,
     policy: RetryPolicy,
@@ -195,14 +206,9 @@ where
             .await
             .with_context(|| format!("{tracker_name} HTTP request failed"))?;
         let status = resp.status();
-        let retryable = match policy {
-            RetryPolicy::Idempotent => {
-                status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
-            }
-            RetryPolicy::RateLimitOnly => status == StatusCode::TOO_MANY_REQUESTS,
-        };
 
-        if !retryable || attempt >= TRACKER_MAX_RETRIES {
+        if !is_retryable_response(status, resp.headers(), policy) || attempt >= TRACKER_MAX_RETRIES
+        {
             return Ok(resp);
         }
 
