@@ -7,12 +7,15 @@ use chrono::{Duration as ChronoDuration, Utc};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::scoring::{extract_fingerprint_marker, has_fingerprint_marker};
 use crate::tracker::{
     CreatedIssue, ExistingIssue, FetchIssuesOptions, IssueComment, IssueTracker, MAX_COMMENT_PAGES,
     NewIssueRequest, PR_COMMENT_MARKER, PrComment, RetryPolicy, send_with_retry,
 };
+
+const MAX_ISSUE_PAGES: usize = 20;
 
 pub struct GitHubTracker {
     client: Client,
@@ -128,43 +131,54 @@ impl GitHubTracker {
         None
     }
 
+    async fn fetch_issues_page(
+        &self,
+        state: &str,
+        since: Option<&str>,
+        page: usize,
+    ) -> Result<Vec<GhIssueResponse>> {
+        let mut url = format!(
+            "{}/repos/{}/issues?state={}&per_page=100&page={}&sort=updated&direction=desc",
+            self.api_base_url, self.repo_slug, state, page
+        );
+        if let Some(s) = since {
+            url.push_str(&format!("&since={s}"));
+        }
+
+        let resp = self
+            .send_with_retry(RetryPolicy::Idempotent, || self.client.get(&url))
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "GitHub API returned {} when fetching {} issues for {}: {}",
+                status,
+                state,
+                self.repo_slug,
+                text
+            );
+        }
+
+        resp.json()
+            .await
+            .context("Failed to parse GitHub issues JSON")
+    }
+
     async fn fetch_state_pages(
         &self,
         state: &str,
         since: Option<&str>,
         max_items: usize,
     ) -> Result<Vec<ExistingIssue>> {
+        if max_items == 0 {
+            return Ok(Vec::new());
+        }
+
         let mut collected = Vec::new();
-        let mut page = 1usize;
 
-        while collected.len() < max_items {
-            let mut url = format!(
-                "{}/repos/{}/issues?state={}&per_page=100&page={}&sort=updated&direction=desc",
-                self.api_base_url, self.repo_slug, state, page
-            );
-            if let Some(s) = since {
-                url.push_str(&format!("&since={s}"));
-            }
-
-            let resp = self
-                .send_with_retry(RetryPolicy::Idempotent, || self.client.get(&url))
-                .await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                anyhow::bail!(
-                    "GitHub API returned {} when fetching {} issues for {}: {}",
-                    status,
-                    state,
-                    self.repo_slug,
-                    text
-                );
-            }
-
-            let items: Vec<GhIssueResponse> = resp
-                .json()
-                .await
-                .context("Failed to parse GitHub issues JSON")?;
+        for page in 1..=MAX_ISSUE_PAGES {
+            let items = self.fetch_issues_page(state, since, page).await?;
             let page_len = items.len();
 
             for item in items {
@@ -186,14 +200,24 @@ impl GitHubTracker {
                     fingerprint,
                 });
                 if collected.len() >= max_items {
-                    break;
+                    return Ok(collected);
                 }
             }
 
             if page_len < 100 {
                 break;
             }
-            page += 1;
+
+            if page == MAX_ISSUE_PAGES {
+                warn!(
+                    repo = %self.repo_slug,
+                    state,
+                    max_pages = MAX_ISSUE_PAGES,
+                    collected = collected.len(),
+                    max_items,
+                    "Reached GitHub issues pagination cap before collecting requested issues; remaining pages skipped"
+                );
+            }
         }
 
         Ok(collected)
@@ -1013,5 +1037,106 @@ mod tests {
         let created = tracker.comment_on_issue(55, &body).await.unwrap();
         assert_eq!(created.id, 601);
         assert!(!created.deduplicated);
+    }
+
+    fn mock_pr_json(number: u64) -> serde_json::Value {
+        serde_json::json!({
+            "number": number,
+            "title": format!("Dependabot PR #{number}"),
+            "body": "Bump dependency",
+            "state": "open",
+            "state_reason": null,
+            "labels": [],
+            "html_url": format!("https://github.com/octo/demo/pull/{number}"),
+            "updated_at": "2026-12-01T00:00:00Z",
+            "pull_request": {"url": format!("https://api.github.com/repos/octo/demo/pulls/{number}")}
+        })
+    }
+
+    fn mock_issue_json(number: u64) -> serde_json::Value {
+        serde_json::json!({
+            "number": number,
+            "title": format!("Issue #{number}"),
+            "body": "Issue details",
+            "state": "open",
+            "state_reason": null,
+            "labels": [{"name": "bug"}],
+            "html_url": format!("https://github.com/octo/demo/issues/{number}"),
+            "updated_at": "2026-12-01T00:00:00Z"
+        })
+    }
+
+    #[tokio::test]
+    async fn fetch_issues_stops_at_page_cap_when_pages_contain_only_prs() {
+        let server = MockServer::start().await;
+        let pr_page: Vec<serde_json::Value> = (1..=100).map(mock_pr_json).collect();
+
+        Mock::given(method("GET"))
+            .and(path("/repos/octo/demo/issues"))
+            .and(query_param("state", "open"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pr_page))
+            .expect(MAX_ISSUE_PAGES as u64)
+            .mount(&server)
+            .await;
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let issues = tracker
+            .fetch_issues(&FetchIssuesOptions {
+                include_closed_days: 0,
+                max_open_issues: 50,
+            })
+            .await
+            .unwrap();
+
+        assert!(issues.is_empty());
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), MAX_ISSUE_PAGES);
+        let requested_pages: Vec<String> = requests
+            .iter()
+            .filter_map(|req| {
+                req.url
+                    .query_pairs()
+                    .find(|(k, _)| k == "page")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .collect();
+        let expected_pages: Vec<String> = (1..=MAX_ISSUE_PAGES).map(|p| p.to_string()).collect();
+        assert_eq!(requested_pages, expected_pages);
+    }
+
+    #[tokio::test]
+    async fn fetch_issues_returns_partial_issues_when_page_cap_reached() {
+        let server = MockServer::start().await;
+
+        for page in 1..=MAX_ISSUE_PAGES {
+            let base = (page as u64) * 1000;
+            let mut items: Vec<serde_json::Value> =
+                (1..=99).map(|i| mock_pr_json(base + i)).collect();
+            items.push(mock_issue_json(page as u64));
+
+            Mock::given(method("GET"))
+                .and(path("/repos/octo/demo/issues"))
+                .and(query_param("state", "open"))
+                .and(query_param("page", page.to_string()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(items))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let tracker = GitHubTracker::new(server.uri(), "octo/demo", Some("tok".into())).unwrap();
+        let issues = tracker
+            .fetch_issues(&FetchIssuesOptions {
+                include_closed_days: 0,
+                max_open_issues: MAX_ISSUE_PAGES + 10,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(issues.len(), MAX_ISSUE_PAGES);
+        let numbers: Vec<u64> = issues.iter().map(|i| i.number).collect();
+        let expected: Vec<u64> = (1..=MAX_ISSUE_PAGES as u64).collect();
+        assert_eq!(numbers, expected);
     }
 }
