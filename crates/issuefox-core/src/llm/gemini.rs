@@ -186,6 +186,20 @@ fn next_thinking_fallback(
     }
 }
 
+fn push_user_part(contents: &mut Vec<Value>, part: Value) {
+    if let Some(last) = contents.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(arr) = last.get_mut("parts").and_then(Value::as_array_mut)
+    {
+        arr.push(part);
+    } else {
+        contents.push(json!({
+            "role": "user",
+            "parts": [part],
+        }));
+    }
+}
+
 impl GeminiProvider {
     pub fn new(base_url: impl Into<String>, api_key: String, timeout_secs: u64) -> Result<Self> {
         let mut headers = HeaderMap::new();
@@ -225,10 +239,7 @@ impl GeminiProvider {
         for msg in &req.messages {
             match msg.role {
                 Role::System => system_parts.push(msg.content.clone()),
-                Role::User => contents.push(json!({
-                    "role": "user",
-                    "parts": [{ "text": msg.content }],
-                })),
+                Role::User => push_user_part(&mut contents, json!({ "text": msg.content })),
                 Role::Assistant => {
                     let mut parts = Vec::new();
                     if !msg.content.is_empty() {
@@ -258,17 +269,7 @@ impl GeminiProvider {
                             "response": { "result": msg.content },
                         }
                     });
-                    if let Some(last) = contents.last_mut()
-                        && last.get("role").and_then(Value::as_str) == Some("user")
-                        && let Some(arr) = last.get_mut("parts").and_then(Value::as_array_mut)
-                    {
-                        arr.push(fn_part);
-                    } else {
-                        contents.push(json!({
-                            "role": "user",
-                            "parts": [fn_part],
-                        }));
-                    }
+                    push_user_part(&mut contents, fn_part);
                 }
             }
         }
@@ -1181,5 +1182,103 @@ mod tests {
             .unwrap();
         assert_eq!(truncated.finish_reason.as_deref(), Some("MAX_TOKENS"));
         assert!(truncated.content.contains("\"candidates\""));
+    }
+
+    #[test]
+    fn merges_user_turn_following_tool_results_into_single_user_turn() {
+        let provider = GeminiProvider::new("https://example.test", "gkey".into(), 30).unwrap();
+
+        let payload = provider.build_payload(&CompletionRequest {
+            model: "gemini-4-neon".into(),
+            messages: vec![
+                Message::system("system instructions"),
+                Message::user("initial scout prompt"),
+                Message::assistant(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "gemini_call_0".into(),
+                            name: "read_file".into(),
+                            arguments: json!({ "path": "Cargo.toml" }),
+                            thought_signature: None,
+                        },
+                        ToolCall {
+                            id: "gemini_call_1".into(),
+                            name: "list_files".into(),
+                            arguments: json!({ "path": "src" }),
+                            thought_signature: None,
+                        },
+                    ],
+                ),
+                Message::tool_result(
+                    "gemini_call_0",
+                    "read_file",
+                    "[package]\nname = \"issuefox\"",
+                ),
+                Message::tool_result("gemini_call_1", "list_files", "lib.rs\nmain.rs"),
+                Message::user("Tool budget reached. Now return ONLY the final JSON object."),
+            ],
+            tools: vec![],
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: true,
+            thinking_level: None,
+        });
+
+        let contents = payload["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(
+            contents[0]["parts"],
+            json!([{ "text": "initial scout prompt" }])
+        );
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[2]["role"], "user");
+        assert_eq!(
+            contents[2]["parts"],
+            json!([
+                {
+                    "functionResponse": {
+                        "name": "read_file",
+                        "response": { "result": "[package]\nname = \"issuefox\"" },
+                    }
+                },
+                {
+                    "functionResponse": {
+                        "name": "list_files",
+                        "response": { "result": "lib.rs\nmain.rs" },
+                    }
+                },
+                {
+                    "text": "Tool budget reached. Now return ONLY the final JSON object.",
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn merges_consecutive_user_messages_into_single_user_turn() {
+        let provider = GeminiProvider::new("https://example.test", "gkey".into(), 30).unwrap();
+
+        let payload = provider.build_payload(&CompletionRequest {
+            model: "gemini-4-neon".into(),
+            messages: vec![Message::user("first part"), Message::user("second part")],
+            tools: vec![],
+            temperature: 0.2,
+            max_tokens: 1024,
+            json_mode: false,
+            thinking_level: None,
+        });
+
+        let contents = payload["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(
+            contents[0]["parts"],
+            json!([
+                { "text": "first part" },
+                { "text": "second part" },
+            ])
+        );
     }
 }
