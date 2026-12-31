@@ -824,11 +824,24 @@ pub fn redact_secrets(input: &str) -> String {
     out.into_owned()
 }
 
-fn redact_pem_private_keys(input: &str) -> Cow<'_, str> {
-    static PEM_BEGIN_RE: OnceLock<Regex> = OnceLock::new();
-    let begin_re =
-        PEM_BEGIN_RE.get_or_init(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
+pub(crate) const REDACTED_PRIVATE_KEY: &str = "[REDACTED_PRIVATE_KEY]";
 
+fn pem_begin_re() -> &'static Regex {
+    static PEM_BEGIN_RE: OnceLock<Regex> = OnceLock::new();
+    PEM_BEGIN_RE.get_or_init(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap())
+}
+
+fn pem_end_re() -> &'static Regex {
+    static PEM_END_RE: OnceLock<Regex> = OnceLock::new();
+    PEM_END_RE.get_or_init(|| Regex::new(r"^-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap())
+}
+
+fn redact_pem_private_keys(input: &str) -> Cow<'_, str> {
+    if !input.contains("-----BEGIN ") {
+        return Cow::Borrowed(input);
+    }
+
+    let begin_re = pem_begin_re();
     let mut search_from = 0;
     let mut out: Option<String> = None;
 
@@ -836,7 +849,7 @@ fn redact_pem_private_keys(input: &str) -> Cow<'_, str> {
         let block_end = find_pem_private_key_end(input, m.start(), m.end());
         let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
         buf.push_str(&input[search_from..m.start()]);
-        buf.push_str("[REDACTED_PRIVATE_KEY]");
+        buf.push_str(REDACTED_PRIVATE_KEY);
         search_from = block_end;
     }
 
@@ -849,51 +862,151 @@ fn redact_pem_private_keys(input: &str) -> Cow<'_, str> {
     }
 }
 
+/// Redacts multi-line PEM private key blocks while preserving exact physical line count and
+/// line endings. Single-line inline/escaped PEM blocks are left for per-line `redact_secrets`.
+pub(crate) fn redact_pem_private_keys_preserving_lines<'a>(
+    input: &'a str,
+    placeholder: &str,
+) -> Cow<'a, str> {
+    if !input.contains("-----BEGIN ") {
+        return Cow::Borrowed(input);
+    }
+
+    let begin_re = pem_begin_re();
+    let mut search_from = 0;
+    let mut copied_up_to = 0;
+    let mut out: Option<String> = None;
+
+    while let Some(m) = begin_re.find_at(input, search_from) {
+        let Some((block_end, allow_diff_prefix)) =
+            find_multiline_pem_end(input, m.start(), m.end())
+        else {
+            search_from = m.end();
+            continue;
+        };
+
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        buf.push_str(&input[copied_up_to..m.start()]);
+        push_line_preserving_pem_placeholder(
+            buf,
+            &input[m.start()..block_end],
+            allow_diff_prefix,
+            placeholder,
+        );
+        copied_up_to = block_end;
+        search_from = block_end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[copied_up_to..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+fn push_line_preserving_pem_placeholder(
+    buf: &mut String,
+    span: &str,
+    allow_diff_prefix: bool,
+    placeholder: &str,
+) {
+    let mut is_first = true;
+    for segment in span.split_inclusive('\n') {
+        let (content, line_ending) = split_line_ending(segment);
+        if is_first {
+            buf.push_str(placeholder);
+            is_first = false;
+        } else {
+            let prefix_len = preserved_pem_line_prefix_len(content, allow_diff_prefix);
+            buf.push_str(&content[..prefix_len]);
+            if !content[prefix_len..]
+                .trim_end_matches([' ', '\t'])
+                .is_empty()
+            {
+                buf.push_str(placeholder);
+            }
+        }
+        buf.push_str(line_ending);
+    }
+}
+
+fn split_line_ending(segment: &str) -> (&str, &str) {
+    if let Some(body) = segment.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = segment.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (segment, "")
+    }
+}
+
 /// Finds the end byte offset of a PEM private-key block starting at `begin_start..begin_end`,
 /// consuming only valid PEM body lines (optional unified-diff prefix `[+ -]`, PEM metadata
 /// headers such as `Proc-Type:`/`DEK-Info:`, blank lines, and base64 lines) plus an immediately
 /// following `-----END [A-Z0-9 ]*PRIVATE KEY-----` footer if present.
 fn find_pem_private_key_end(input: &str, begin_start: usize, begin_end: usize) -> usize {
-    static PEM_END_RE: OnceLock<Regex> = OnceLock::new();
-    let pem_end_re =
-        PEM_END_RE.get_or_init(|| Regex::new(r"^-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
+    if let Some((block_end, _allow_diff_prefix)) =
+        find_multiline_pem_end(input, begin_start, begin_end)
+    {
+        return block_end;
+    }
 
-    let line_start = input[..begin_start]
-        .rfind('\n')
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
-    let line_prefix = &input[line_start..begin_start];
-    let allow_diff_prefix = line_prefix.starts_with(['+', '-'])
-        || (line_prefix.starts_with(' ') && is_in_unified_diff_hunk(input, line_start));
+    let (same_line_tail, _) = split_same_line_tail(input, begin_end);
+    let end_re = pem_end_re();
+    find_escaped_newline_pem_end(same_line_tail, begin_end, end_re)
+        .or_else(|| find_inline_pem_end(same_line_tail, begin_end, end_re))
+        .unwrap_or(begin_end)
+}
 
+/// Finds the end byte offset and unified-diff prefix mode of a multi-line PEM private-key block.
+/// Returns `None` when non-whitespace text follows the BEGIN marker on the same physical line
+/// (single-line inline or `\n`-escaped PEM blocks).
+fn find_multiline_pem_end(
+    input: &str,
+    begin_start: usize,
+    begin_end: usize,
+) -> Option<(usize, bool)> {
+    let (same_line_tail, next_line_rel) = split_same_line_tail(input, begin_end);
+    if !same_line_tail.trim_matches([' ', '\t']).is_empty() {
+        return None;
+    }
+
+    let allow_diff_prefix = pem_allow_diff_prefix(input, begin_start);
+    let Some(next_rel) = next_line_rel else {
+        return Some((begin_end, allow_diff_prefix));
+    };
+
+    let block_end = scan_multiline_pem_body(
+        input,
+        begin_end + next_rel,
+        begin_end,
+        allow_diff_prefix,
+        pem_end_re(),
+    );
+    Some((block_end, allow_diff_prefix))
+}
+
+fn split_same_line_tail(input: &str, begin_end: usize) -> (&str, Option<usize>) {
     let rest = &input[begin_end..];
-    let (same_line_tail, next_line_rel) = match rest.find('\n') {
+    match rest.find('\n') {
         Some(nl) => (
             rest[..nl].strip_suffix('\r').unwrap_or(&rest[..nl]),
             Some(nl + 1),
         ),
         None => (rest, None),
-    };
-
-    // If non-whitespace text follows the BEGIN marker on the same line, only consume an inline
-    // or `\n`-escaped PEM block on that same line (never subsequent physical lines).
-    if !same_line_tail.trim_matches([' ', '\t']).is_empty() {
-        return find_escaped_newline_pem_end(same_line_tail, begin_end, pem_end_re)
-            .or_else(|| find_inline_pem_end(same_line_tail, begin_end, pem_end_re))
-            .unwrap_or(begin_end);
     }
+}
 
-    let Some(next_rel) = next_line_rel else {
-        return begin_end;
-    };
-
-    scan_multiline_pem_body(
-        input,
-        begin_end + next_rel,
-        begin_end,
-        allow_diff_prefix,
-        pem_end_re,
-    )
+fn pem_allow_diff_prefix(input: &str, begin_start: usize) -> bool {
+    let line_start = input[..begin_start]
+        .rfind('\n')
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let line_prefix = &input[line_start..begin_start];
+    line_prefix.starts_with(['+', '-'])
+        || (line_prefix.starts_with(' ') && is_in_unified_diff_hunk(input, line_start))
 }
 
 fn scan_multiline_pem_body(
@@ -907,10 +1020,7 @@ fn scan_multiline_pem_body(
 
     while pos < input.len() {
         let (raw_line, line_content_end, next_pos) = split_next_line(input, pos);
-        let after_diff_offset = strip_optional_diff_prefix_len(raw_line, allow_diff_prefix);
-        let after_diff = &raw_line[after_diff_offset..];
-        let leading_ws = after_diff.len() - after_diff.trim_start_matches([' ', '\t']).len();
-        let body_start_in_raw = after_diff_offset + leading_ws;
+        let body_start_in_raw = preserved_pem_line_prefix_len(raw_line, allow_diff_prefix);
         let trimmed_start = &raw_line[body_start_in_raw..];
 
         if let Some(end_match) = pem_end_re.find(trimmed_start) {
@@ -1236,6 +1346,13 @@ fn looks_like_strong_pem_chunk(chunk: &str) -> bool {
     let has_lower = chunk.bytes().any(|b| b.is_ascii_lowercase());
     let has_internal_upper = chunk.bytes().skip(1).any(|b| b.is_ascii_uppercase());
     (has_alpha && has_digit) || (has_lower && has_internal_upper)
+}
+
+fn preserved_pem_line_prefix_len(raw_line: &str, allow_diff_prefix: bool) -> usize {
+    let after_diff = strip_optional_diff_prefix_len(raw_line, allow_diff_prefix);
+    let rest = &raw_line[after_diff..];
+    let leading_ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    after_diff + leading_ws
 }
 
 fn strip_optional_diff_prefix_len(raw_line: &str, allow_diff_prefix: bool) -> usize {
@@ -2175,6 +2292,72 @@ const HEADER_ONLY = \"[REDACTED_PRIVATE_KEY]\";
 // [REDACTED_PRIVATE_KEY] Format: PKCS8";
 
         assert_eq!(redact_secrets(sample), expected);
+    }
+
+    #[test]
+    fn redact_pem_private_keys_preserving_lines_keeps_line_layout_and_diff_prefixes() {
+        // Single-line escaped PEM with no multi-line block returns Borrowed unchanged.
+        let single_line = r#"const K: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow==\n-----END RSA PRIVATE KEY-----";"#;
+        assert!(matches!(
+            redact_pem_private_keys_preserving_lines(single_line, REDACTED_PRIVATE_KEY),
+            Cow::Borrowed(s) if s == single_line
+        ));
+
+        // Single-line escaped PEM followed by a multi-line PEM preserves the single-line entry
+        // verbatim and redacts only the multi-line block with CRLF and blank lines intact.
+        let mixed = concat!(
+            "const ESC: &str = \"-----BEGIN PRIVATE KEY-----\\nMIIEow==\\n-----END PRIVATE KEY-----\";\r\n",
+            "  -----BEGIN RSA PRIVATE KEY-----\r\n",
+            "  Proc-Type: 4,ENCRYPTED\r\n",
+            "\r\n",
+            "  MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn\r\n",
+            "  -----END RSA PRIVATE KEY-----\";\r\n",
+        );
+        let expected_mixed = concat!(
+            "const ESC: &str = \"-----BEGIN PRIVATE KEY-----\\nMIIEow==\\n-----END PRIVATE KEY-----\";\r\n",
+            "  [REDACTED_PRIVATE_KEY]\r\n",
+            "  [REDACTED_PRIVATE_KEY]\r\n",
+            "\r\n",
+            "  [REDACTED_PRIVATE_KEY]\r\n",
+            "  [REDACTED_PRIVATE_KEY]\";\r\n",
+        );
+        assert_eq!(
+            redact_pem_private_keys_preserving_lines(mixed, REDACTED_PRIVATE_KEY),
+            expected_mixed
+        );
+
+        // Unified-diff hunk preserves `+`, `-`, ` ` prefixes (including 6-hyphen `------END`)
+        // and supports empty placeholder mode for search matching.
+        let diff_pem = "\
+@@ -1,4 +1,4 @@
+ -----BEGIN RSA PRIVATE KEY-----
+-MIIEowIBAAKCAQEAoldKeyData123456
++MIIEowIBAAKCAQEAnewKeyData654321
+------END RSA PRIVATE KEY-----
++pub fn after() {}";
+        let expected_diff = "\
+@@ -1,4 +1,4 @@
+ [REDACTED_PRIVATE_KEY]
+-[REDACTED_PRIVATE_KEY]
++[REDACTED_PRIVATE_KEY]
+-[REDACTED_PRIVATE_KEY]
++pub fn after() {}";
+        assert_eq!(
+            redact_pem_private_keys_preserving_lines(diff_pem, REDACTED_PRIVATE_KEY),
+            expected_diff
+        );
+
+        let expected_stripped = "\
+@@ -1,4 +1,4 @@
+ 
+-
++
+-
++pub fn after() {}";
+        assert_eq!(
+            redact_pem_private_keys_preserving_lines(diff_pem, ""),
+            expected_stripped
+        );
     }
 
     #[test]
