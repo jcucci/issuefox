@@ -18,7 +18,9 @@ use issuefox_core::config::{
     Config, DEFAULT_CATALOG_URL, ProviderConfig, ProviderKind, TrackerKind,
 };
 use issuefox_core::git::{ScopeSelection, repo_root};
-use issuefox_core::pipeline::{ProgressEvent, ScanPipelineOptions, run_scan_pipeline};
+use issuefox_core::pipeline::{
+    ProgressEvent, ScanPipelineOptions, ScanPipelineOutput, run_scan_pipeline,
+};
 use issuefox_core::state::DismissalStore;
 use issuefox_core::tracker::{IssueTracker, build_github_pr_tracker, build_tracker};
 use triage::{TriageParams, render_tty_report, run_interactive_triage};
@@ -446,23 +448,12 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
             "!".yellow().bold(),
             pipeline_out.scope.label
         );
+        let report = build_empty_scan_report(&cfg, pipeline_out, args.dry_run);
         if let Some(pr_number) = pr_comment {
-            let report = ScanReport {
-                scope: pipeline_out.scope.label.clone(),
-                head_sha: pipeline_out.scope.head_sha.clone(),
-                provider: cfg.provider.kind.as_str().to_string(),
-                model: pipeline_out.scout_model,
-                scorer_model: pipeline_out.scorer_model,
-                dry_run: args.dry_run,
-                suggestions: Vec::new(),
-                created: Vec::new(),
-                below_ci_threshold: 0,
-                capped_by_max_create: 0,
-                token_usage: pipeline_out.token_usage,
-                estimated_cost_usd: pipeline_out.estimated_cost_usd,
-                budget_guard_note: pipeline_out.budget_guard_note,
-            };
             post_and_log_pr_comment(&report, pr_number, pr_tracker_ref).await?;
+        }
+        if let Some(rendered) = render_empty_scope_output(format, &report)? {
+            print!("{rendered}");
         }
         return Ok(());
     }
@@ -546,6 +537,36 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
     );
 
     Ok(())
+}
+
+fn build_empty_scan_report(
+    cfg: &Config,
+    pipeline_out: ScanPipelineOutput,
+    dry_run: bool,
+) -> ScanReport {
+    ScanReport {
+        scope: pipeline_out.scope.label,
+        head_sha: pipeline_out.scope.head_sha,
+        provider: cfg.provider.kind.as_str().to_string(),
+        model: pipeline_out.scout_model,
+        scorer_model: pipeline_out.scorer_model,
+        dry_run,
+        suggestions: Vec::new(),
+        created: Vec::new(),
+        below_ci_threshold: 0,
+        capped_by_max_create: 0,
+        token_usage: pipeline_out.token_usage,
+        estimated_cost_usd: pipeline_out.estimated_cost_usd,
+        budget_guard_note: pipeline_out.budget_guard_note,
+    }
+}
+
+fn render_empty_scope_output(format: OutputFormat, report: &ScanReport) -> Result<Option<String>> {
+    match format {
+        OutputFormat::Md => Ok(Some(render_markdown(report))),
+        OutputFormat::Json => Ok(Some(format!("{}\n", render_json(report)?))),
+        OutputFormat::Tty => Ok(None),
+    }
 }
 
 async fn post_and_log_pr_comment(
@@ -696,6 +717,47 @@ fn resolve_scope_selection(args: &ScanArgs) -> ScopeSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_empty_scope_output_emits_valid_json_and_md_and_skips_tty() {
+        let report = ScanReport {
+            scope: "commit range `HEAD..HEAD`".into(),
+            head_sha: "abc1234".into(),
+            provider: "ollama".into(),
+            model: "qwen2.5-coder:14b".into(),
+            scorer_model: "qwen2.5-coder:14b".into(),
+            dry_run: true,
+            suggestions: Vec::new(),
+            created: Vec::new(),
+            below_ci_threshold: 0,
+            capped_by_max_create: 0,
+            token_usage: issuefox_core::llm::TokenUsage::default(),
+            estimated_cost_usd: None,
+            budget_guard_note: None,
+        };
+
+        let json_out = render_empty_scope_output(OutputFormat::Json, &report)
+            .unwrap()
+            .expect("json format should emit output");
+        assert!(json_out.ends_with('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["scope"], "commit range `HEAD..HEAD`");
+        assert_eq!(parsed["suggestions"], serde_json::json!([]));
+        assert_eq!(parsed["created"], serde_json::json!([]));
+        assert_eq!(parsed["dry_run"], true);
+
+        let md_out = render_empty_scope_output(OutputFormat::Md, &report)
+            .unwrap()
+            .expect("md format should emit output");
+        assert!(md_out.contains("## IssueFox Scan Summary"));
+        assert!(md_out.contains("No high-signal follow-up issues found for this scope."));
+
+        assert!(
+            render_empty_scope_output(OutputFormat::Tty, &report)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn formats_dry_run_pr_comment_warning_with_actionable_guidance() {

@@ -213,17 +213,20 @@ pub fn render_markdown(report: &ScanReport) -> String {
         out.push_str(&format!(
             "<details>\n<summary>{}. {} ({})</summary>\n\n",
             idx + 1,
-            s.title,
+            sanitize_details_content(&s.title),
             s.quadrant.display_name()
         ));
         if !s.witty_rationale.is_empty() {
-            out.push_str(&format!("> {}\n\n", s.witty_rationale));
+            out.push_str(&format!(
+                "> {}\n\n",
+                sanitize_details_content(&s.witty_rationale)
+            ));
         }
-        out.push_str(&format!("{}\n\n", s.summary));
+        out.push_str(&format!("{}\n\n", sanitize_details_content(&s.summary)));
         if !s.evidence.is_empty() {
             out.push_str("**Evidence:**\n");
             for ev in &s.evidence {
-                out.push_str(&format!("- `{ev}`\n"));
+                out.push_str(&format!("- `{}`\n", sanitize_details_content(ev)));
             }
             out.push('\n');
         }
@@ -231,7 +234,7 @@ pub fn render_markdown(report: &ScanReport) -> String {
             out.push_str("**Acceptance Criteria:**\n");
             for ac in &s.acceptance_criteria {
                 let cleaned = ac.trim_start_matches("- [ ] ").trim_start_matches("- ");
-                out.push_str(&format!("- [ ] {cleaned}\n"));
+                out.push_str(&format!("- [ ] {}\n", sanitize_details_content(cleaned)));
             }
             out.push('\n');
         }
@@ -708,6 +711,43 @@ mod tests {
             .unwrap();
         assert!(second.updated);
         assert_eq!(tracker.comments.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn render_markdown_sanitizes_closing_details_tags() {
+        let mut s = make_suggestion("Fix </details> in title", 9, 8, "fp-md-html");
+        s.witty_rationale = "Watch out for </DETAILS> tags".into();
+        s.summary = "Summary contains </details > tag".into();
+        s.evidence = vec!["src/ci.rs:10 literal </details>".into()];
+        s.acceptance_criteria = vec!["- [ ] Escape </DeTaIlS  > everywhere".into()];
+
+        let report = ScanReport {
+            scope: "range main..HEAD".into(),
+            head_sha: "abc1234".into(),
+            provider: "antigravity".into(),
+            model: "gemini-4-neon".into(),
+            scorer_model: "gemini-4-hydrogen".into(),
+            dry_run: false,
+            suggestions: vec![s],
+            created: vec![],
+            below_ci_threshold: 0,
+            capped_by_max_create: 0,
+            token_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+            budget_guard_note: None,
+        };
+
+        let md = render_markdown(&report);
+        assert_eq!(md.matches("<details>").count(), 1);
+        assert_eq!(CLOSING_DETAILS_RE.find_iter(&md).count(), 1);
+        assert!(md.ends_with("</details>\n\n"));
+        // 1 in the summary table title + 5 across title, witty_rationale, summary, evidence, acceptance_criteria.
+        assert_eq!(md.matches("&lt;/details&gt;").count(), 6);
+        assert!(md.contains("<summary>1. Fix &lt;/details&gt; in title"));
+        assert!(md.contains("> Watch out for &lt;/details&gt; tags"));
+        assert!(md.contains("Summary contains &lt;/details&gt; tag"));
+        assert!(md.contains("- `src/ci.rs:10 literal &lt;/details&gt;`"));
+        assert!(md.contains("- [ ] Escape &lt;/details&gt; everywhere"));
     }
 
     #[test]
