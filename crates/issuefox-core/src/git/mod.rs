@@ -304,6 +304,36 @@ pub fn collect_scope(
     }
 }
 
+fn resolve_merge_base(root: &Path, left: &str, right: &str) -> Result<String> {
+    let out = run_git(root, &["merge-base", "--", left, right])?;
+    let sha = out.trim();
+    if sha.is_empty() {
+        anyhow::bail!("git merge-base returned empty output for '{left}' and '{right}'");
+    }
+    Ok(sha.to_string())
+}
+
+fn resolve_git_range<'a>(root: &Path, range: &'a str) -> Result<Cow<'a, str>> {
+    let Some((raw_left, raw_right)) = range.split_once("...") else {
+        return Ok(Cow::Borrowed(range));
+    };
+
+    let left = if raw_left.is_empty() {
+        "HEAD"
+    } else {
+        raw_left
+    };
+    let right = if raw_right.is_empty() {
+        "HEAD"
+    } else {
+        raw_right
+    };
+
+    let merge_base = resolve_merge_base(root, left, right)
+        .with_context(|| format!("Failed to resolve merge-base for git range '{range}'"))?;
+    Ok(Cow::Owned(format!("{merge_base}..{right}")))
+}
+
 fn resolve_auto_scope(root: &Path) -> ScopeSelection {
     if let Ok(status) = run_git(root, &["status", "--porcelain"])
         && !status.trim().is_empty()
@@ -315,7 +345,11 @@ fn resolve_auto_scope(root: &Path) -> ScopeSelection {
         && let Ok(count) = run_git(root, &["rev-list", "--count", &format!("{base}..HEAD")])
         && count.trim().parse::<usize>().unwrap_or(0) > 0
     {
-        return ScopeSelection::Range(format!("{base}..HEAD"));
+        let range = match resolve_merge_base(root, &base, "HEAD") {
+            Ok(merge_base) => format!("{merge_base}..HEAD"),
+            Err(_) => format!("{base}..HEAD"),
+        };
+        return ScopeSelection::Range(range);
     }
 
     ScopeSelection::RepoChurn
@@ -329,22 +363,27 @@ fn collect_range_scope(
     context_files: Vec<FileSnapshot>,
     budget: usize,
 ) -> Result<CodeScope> {
-    let commit_log = run_git(root, &["log", "--oneline", "-n", "50", range])
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect::<Vec<_>>();
+    let effective_range = resolve_git_range(root, range)?;
 
-    let raw_files = run_git(root, &["diff", "--name-only", range])
+    let commit_log = run_git(
+        root,
+        &["log", "--oneline", "-n", "50", effective_range.as_ref()],
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .map(String::from)
+    .collect::<Vec<_>>();
+
+    let raw_files = run_git(root, &["diff", "--name-only", effective_range.as_ref()])
         .with_context(|| format!("Failed to inspect git range '{range}'"))?;
 
     let changed_files = filter_paths(raw_files.lines(), ignore_set);
     let diff_raw = if changed_files.is_empty() {
         String::new()
     } else {
-        let mut args = vec!["diff", "--unified=3", range, "--"];
+        let mut args = vec!["diff", "--unified=3", effective_range.as_ref(), "--"];
         for f in &changed_files {
             args.push(f.as_str());
         }
@@ -1981,6 +2020,146 @@ Config { api_key: resolved_key, timeout: 30 }";
         assert!(scope.commit_log[0].contains("add feature"));
         assert!(scope.diff_text.contains("pub fn feature"));
         assert!(!scope.diff_text.contains("unrelated_on_main"));
+    }
+
+    fn init_diverged_feature_repo() -> (tempfile::TempDir, String) {
+        let dir = tempdir().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]).unwrap();
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(dir.path(), &["config", "user.name", "Test"]).unwrap();
+
+        std::fs::write(dir.path().join("base.rs"), "pub fn base() {}\n").unwrap();
+        run_git(dir.path(), &["add", "."]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "initial"]).unwrap();
+        let merge_base = run_git(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        run_git(dir.path(), &["checkout", "-b", "feat/pr"]).unwrap();
+        std::fs::write(dir.path().join("feature.rs"), "pub fn feature() {}\n").unwrap();
+        run_git(dir.path(), &["add", "."]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "add feature"]).unwrap();
+
+        run_git(dir.path(), &["checkout", "main"]).unwrap();
+        std::fs::write(
+            dir.path().join("unrelated_on_main.rs"),
+            "pub fn unrelated() {}\n",
+        )
+        .unwrap();
+        run_git(dir.path(), &["add", "."]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "unrelated main commit"]).unwrap();
+
+        run_git(dir.path(), &["checkout", "feat/pr"]).unwrap();
+        (dir, merge_base)
+    }
+
+    fn assert_feature_only_scope(scope: &CodeScope) {
+        assert_eq!(scope.changed_files, vec!["feature.rs"]);
+        assert_eq!(scope.commit_log.len(), 1);
+        assert!(scope.commit_log[0].contains("add feature"));
+        assert!(
+            !scope
+                .commit_log
+                .iter()
+                .any(|line| line.contains("unrelated main commit"))
+        );
+        assert!(scope.diff_text.contains("pub fn feature"));
+        assert!(!scope.diff_text.contains("unrelated_on_main"));
+        assert!(!scope.diff_text.contains("pub fn unrelated"));
+    }
+
+    #[test]
+    fn auto_scope_on_diverged_feature_branch_excludes_post_branch_base_commits() {
+        let (dir, merge_base) = init_diverged_feature_repo();
+
+        let scope = collect_scope(dir.path(), ScopeSelection::Auto, &[], &[], 50_000).unwrap();
+
+        assert_eq!(scope.label, format!("commit range `{merge_base}..HEAD`"));
+        assert_feature_only_scope(&scope);
+    }
+
+    #[test]
+    fn triple_dot_range_excludes_post_branch_base_commits_and_supports_omitted_endpoints() {
+        let (dir, _merge_base) = init_diverged_feature_repo();
+
+        for range in ["main...HEAD", "main..."] {
+            let scope = collect_scope(
+                dir.path(),
+                ScopeSelection::Range(range.to_string()),
+                &[],
+                &[],
+                50_000,
+            )
+            .unwrap();
+
+            assert_eq!(scope.label, format!("commit range `{range}`"));
+            assert_feature_only_scope(&scope);
+        }
+
+        let empty_scope = collect_scope(
+            dir.path(),
+            ScopeSelection::Range("...".to_string()),
+            &[],
+            &[],
+            50_000,
+        )
+        .unwrap();
+        assert!(empty_scope.changed_files.is_empty());
+        assert!(empty_scope.commit_log.is_empty());
+        assert!(empty_scope.diff_text.is_empty());
+
+        // From `main`, `...feat/pr` defaults the left endpoint to HEAD (`main`).
+        run_git(dir.path(), &["checkout", "main"]).unwrap();
+        let left_omitted = collect_scope(
+            dir.path(),
+            ScopeSelection::Range("...feat/pr".to_string()),
+            &[],
+            &[],
+            50_000,
+        )
+        .unwrap();
+        assert_eq!(left_omitted.label, "commit range `...feat/pr`");
+        assert_feature_only_scope(&left_omitted);
+    }
+
+    #[test]
+    fn resolve_auto_scope_falls_back_when_merge_base_fails() {
+        let dir = tempdir().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]).unwrap();
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(dir.path(), &["config", "user.name", "Test"]).unwrap();
+
+        std::fs::write(dir.path().join("base.rs"), "pub fn base() {}\n").unwrap();
+        run_git(dir.path(), &["add", "."]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "initial"]).unwrap();
+
+        run_git(dir.path(), &["checkout", "--orphan", "orphan"]).unwrap();
+        run_git(dir.path(), &["rm", "-rf", "."]).unwrap();
+        std::fs::write(dir.path().join("orphan.rs"), "pub fn orphan() {}\n").unwrap();
+        run_git(dir.path(), &["add", "."]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "orphan commit"]).unwrap();
+
+        assert!(resolve_merge_base(dir.path(), "main", "HEAD").is_err());
+
+        match resolve_auto_scope(dir.path()) {
+            ScopeSelection::Range(range) => assert_eq!(range, "main..HEAD"),
+            other => panic!("expected fallback Range(\"main..HEAD\"), got {other:?}"),
+        }
+
+        // Explicit triple-dot range with no common ancestor surfaces an error cleanly.
+        let err = collect_scope(
+            dir.path(),
+            ScopeSelection::Range("main...HEAD".to_string()),
+            &[],
+            &[],
+            50_000,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to resolve merge-base for git range 'main...HEAD'")
+        );
     }
 
     #[test]
