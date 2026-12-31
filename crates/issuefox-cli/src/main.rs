@@ -267,21 +267,41 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
     });
     let show_tty_progress = format == OutputFormat::Tty;
 
+    if args.dry_run
+        && let Some(pr_number) = pr_comment
+    {
+        eprintln!(
+            "{}",
+            format_dry_run_pr_comment_warning(pr_number, show_tty_progress)
+        );
+    }
+
+    let non_interactive =
+        args.ci || args.no_create || pr_comment.is_some() || format != OutputFormat::Tty;
     let tracker_name = cfg.tracker.kind.display_name();
-    let tracker = if args.no_issues && args.dry_run {
-        None
-    } else {
+    let needs_tracker = should_build_tracker(
+        args.no_issues,
+        args.dry_run,
+        non_interactive,
+        args.ci && cfg.ci.auto_create,
+        pr_comment.is_some(),
+        cfg.tracker.kind,
+    );
+    let tracker = if needs_tracker {
         build_tracker(&cfg.tracker, &root)?
+    } else {
+        None
     };
     let tracker_ref: Option<&dyn IssueTracker> = tracker.as_deref();
 
     // In hybrid setups (Linear issues + GitHub PRs), allow `--pr-comment` to target GitHub
     // automatically when a GitHub repo is configured or auto-detected.
-    let pr_tracker = if pr_comment.is_some() && cfg.tracker.kind == TrackerKind::Linear {
-        build_github_pr_tracker(&cfg, &root)?
-    } else {
-        None
-    };
+    let pr_tracker =
+        if !args.dry_run && pr_comment.is_some() && cfg.tracker.kind == TrackerKind::Linear {
+            build_github_pr_tracker(&cfg, &root)?
+        } else {
+            None
+        };
     let pr_tracker_ref: Option<&dyn IssueTracker> = pr_tracker.as_deref().or(tracker_ref);
 
     let mut pipeline_out = run_scan_pipeline(
@@ -447,7 +467,7 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
         return Ok(());
     }
 
-    if args.ci || pr_comment.is_some() || format != OutputFormat::Tty {
+    if non_interactive {
         let (created, below_ci_threshold, capped_by_max_create) = if args.ci {
             run_ci_creation(&CiCreationParams {
                 suggestions: &pipeline_out.suggestions,
@@ -544,12 +564,38 @@ async fn post_and_log_pr_comment(
         }
         None => {
             eprintln!(
-                "{} Would upsert sticky PR comment on #{pr_number}",
+                "{} Skipped PR comment on #{pr_number} (--dry-run skips all tracker writes; use --no-create to post PR comments without creating issues)",
                 "[dry-run]".yellow().bold()
             );
         }
     }
     Ok(())
+}
+
+fn format_dry_run_pr_comment_warning(pr_number: u64, colored: bool) -> String {
+    let msg = format!(
+        "--dry-run is combined with --pr-comment {pr_number}; --dry-run skips both issue creation and PR comments. Use --no-create --pr-comment {pr_number} to post PR comments without creating issues."
+    );
+    if colored {
+        format!("{} {msg}", "warn:".yellow().bold())
+    } else {
+        format!("warn: {msg}")
+    }
+}
+
+fn should_build_tracker(
+    no_issues: bool,
+    dry_run: bool,
+    non_interactive: bool,
+    ci_auto_create: bool,
+    has_pr_comment: bool,
+    tracker_kind: TrackerKind,
+) -> bool {
+    !no_issues
+        || (!dry_run
+            && (!non_interactive
+                || ci_auto_create
+                || (has_pr_comment && tracker_kind != TrackerKind::Linear)))
 }
 
 fn format_progress_diagnostic(event: &ProgressEvent, colored: bool) -> Option<String> {
@@ -644,5 +690,98 @@ fn resolve_scope_selection(args: &ScanArgs) -> ScopeSelection {
         ScopeSelection::RepoChurn
     } else {
         ScopeSelection::Auto
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_dry_run_pr_comment_warning_with_actionable_guidance() {
+        let plain = format_dry_run_pr_comment_warning(42, false);
+        assert!(plain.starts_with("warn: "));
+        assert!(plain.contains("--dry-run"));
+        assert!(plain.contains("--pr-comment 42"));
+        assert!(plain.contains("--no-create --pr-comment 42"));
+
+        let colored = format_dry_run_pr_comment_warning(42, true);
+        assert!(colored.contains("--dry-run"));
+        assert!(colored.contains("--no-create --pr-comment 42"));
+    }
+
+    #[test]
+    fn should_build_tracker_handles_no_issues_no_create_dry_run_and_hybrid_linear() {
+        // Fetching existing issues always requires the tracker.
+        assert!(should_build_tracker(
+            false,
+            true,
+            true,
+            false,
+            false,
+            TrackerKind::Github
+        ));
+        // --no-issues --dry-run skips building any tracker.
+        assert!(!should_build_tracker(
+            true,
+            true,
+            true,
+            true,
+            true,
+            TrackerKind::Github
+        ));
+        // --no-issues --ci --no-create without PR comment needs no tracker.
+        assert!(!should_build_tracker(
+            true,
+            false,
+            true,
+            false,
+            false,
+            TrackerKind::Github
+        ));
+        // --no-issues --ci --no-create --pr-comment on GitHub/GitLab needs the tracker for PR comment.
+        assert!(should_build_tracker(
+            true,
+            false,
+            true,
+            false,
+            true,
+            TrackerKind::Github
+        ));
+        assert!(should_build_tracker(
+            true,
+            false,
+            true,
+            false,
+            true,
+            TrackerKind::Gitlab
+        ));
+        // Hybrid Linear + GitHub PR comment with --no-issues --no-create does not need Linear tracker.
+        assert!(!should_build_tracker(
+            true,
+            false,
+            true,
+            false,
+            true,
+            TrackerKind::Linear
+        ));
+        // --no-issues --ci with auto_create = true still needs the tracker to create issues.
+        assert!(should_build_tracker(
+            true,
+            false,
+            true,
+            true,
+            false,
+            TrackerKind::Linear
+        ));
+        // Interactive mode without --dry-run still needs the tracker to create/comment on approval.
+        assert!(should_build_tracker(
+            true,
+            false,
+            false,
+            false,
+            false,
+            TrackerKind::Github
+        ));
     }
 }

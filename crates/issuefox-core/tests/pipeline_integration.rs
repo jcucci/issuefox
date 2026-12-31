@@ -1697,3 +1697,193 @@ async fn pipeline_bounds_default_gemini_thinking_enforces_budget_and_reports_sta
         } if stage == "skeptic" && *c > 0.15
     )));
 }
+
+fn sample_high_value_suggestion() -> ScoredSuggestion {
+    ScoredSuggestion {
+        title: "Handle invalid port without panicking".into(),
+        category: "bugs".into(),
+        summary: "parse_port calls unwrap() on user input.".into(),
+        why_it_matters: "Crashes startup on invalid config.".into(),
+        evidence: vec!["src/net.rs:12".into()],
+        acceptance_criteria: vec!["Return Result<u16, ParseIntError>".into()],
+        related_issue: None,
+        human_value: 9,
+        ai_readiness: 9,
+        quadrant: Quadrant::PrimeBotSnack,
+        witty_rationale: "Unwrap is not an error-handling strategy.".into(),
+        critique_notes: "Concrete bug.".into(),
+        fingerprint: "fp-port-1".into(),
+    }
+}
+
+fn build_pr_test_report(
+    head_sha: &str,
+    dry_run: bool,
+    suggestions: Vec<ScoredSuggestion>,
+    created: Vec<issuefox_core::tracker::CreatedIssue>,
+    below_ci_threshold: usize,
+    capped_by_max_create: usize,
+) -> ScanReport {
+    ScanReport {
+        scope: "range main..HEAD".into(),
+        head_sha: head_sha.into(),
+        provider: "antigravity".into(),
+        model: "gemini-4-neon".into(),
+        scorer_model: "gemini-4-hydrogen".into(),
+        dry_run,
+        suggestions,
+        created,
+        below_ci_threshold,
+        capped_by_max_create,
+        token_usage: TokenUsage::default(),
+        estimated_cost_usd: None,
+        budget_guard_note: None,
+    }
+}
+
+async fn mount_no_create_pr_comment_mocks(gh_server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/repos/octo/sample/issues"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(gh_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/sample/issues/77/comments"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(gh_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/octo/sample/issues/77/comments"))
+        .and(body_string_contains(PR_COMMENT_MARKER))
+        .and(body_string_contains(
+            "Handle invalid port without panicking",
+        ))
+        .and(body_string_contains("**0** auto-created"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 9101,
+            "html_url": "https://github.com/octo/sample/pull/77#issuecomment-9101"
+        })))
+        .expect(1)
+        .mount(gh_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octo/sample/issues/77/comments"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": 9101,
+            "body": format!("{PR_COMMENT_MARKER}\n## IssueFox Follow-Up Suggestions\n")
+        }])))
+        .expect(1)
+        .mount(gh_server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/octo/sample/issues/comments/9101"))
+        .and(body_string_contains(PR_COMMENT_MARKER))
+        .and(body_string_contains("def5678"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 9101,
+            "html_url": "https://github.com/octo/sample/pull/77#issuecomment-9101"
+        })))
+        .expect(1)
+        .mount(gh_server)
+        .await;
+}
+
+#[tokio::test]
+async fn no_create_pr_comment_mode_posts_and_updates_without_creating_issues() {
+    use issuefox_core::config::ScanOverrides;
+
+    let suggestions = vec![sample_high_value_suggestion()];
+    let gh_server = MockServer::start().await;
+    mount_no_create_pr_comment_mocks(&gh_server).await;
+
+    let tracker =
+        GitHubTracker::new(gh_server.uri(), "octo/sample", Some("ghp_test".into())).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.apply_overrides(&ScanOverrides {
+        ci_mode: true,
+        no_create: true,
+        ..ScanOverrides::default()
+    });
+    assert!(!cfg.ci.auto_create);
+
+    let base_labels = vec!["issuefox".to_string()];
+    let (created, below, capped) = run_ci_creation(&CiCreationParams {
+        suggestions: &suggestions,
+        existing_issues: &[],
+        ci: &cfg.ci,
+        base_labels: &base_labels,
+        head_sha: "abc1234",
+        scope_label: "range main..HEAD",
+        dry_run: false,
+        tracker: Some(&tracker),
+    })
+    .await
+    .unwrap();
+    assert!(created.is_empty());
+
+    let report_v1 = build_pr_test_report("abc1234", false, suggestions, created, below, capped);
+    let c1 = post_pr_comment(&report_v1, 77, Some(&tracker))
+        .await
+        .unwrap()
+        .expect("should post sticky PR comment");
+    assert_eq!(c1.id, 9101);
+    assert!(!c1.updated);
+
+    let mut report_v2 = report_v1;
+    report_v2.head_sha = "def5678".into();
+    let c2 = post_pr_comment(&report_v2, 77, Some(&tracker))
+        .await
+        .unwrap()
+        .expect("should update sticky PR comment");
+    assert_eq!(c2.id, 9101);
+    assert!(c2.updated);
+}
+
+#[tokio::test]
+async fn dry_run_pr_comment_mode_skips_both_issue_creation_and_pr_comment() {
+    let suggestions = vec![sample_high_value_suggestion()];
+    let gh_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/octo/sample/issues"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&gh_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/octo/sample/issues/77/comments"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&gh_server)
+        .await;
+
+    let tracker =
+        GitHubTracker::new(gh_server.uri(), "octo/sample", Some("ghp_test".into())).unwrap();
+    let default_cfg = Config::default();
+    let base_labels = vec!["issuefox".to_string()];
+
+    let (created, below, capped) = run_ci_creation(&CiCreationParams {
+        suggestions: &suggestions,
+        existing_issues: &[],
+        ci: &default_cfg.ci,
+        base_labels: &base_labels,
+        head_sha: "abc1234",
+        scope_label: "range main..HEAD",
+        dry_run: true,
+        tracker: Some(&tracker),
+    })
+    .await
+    .unwrap();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].number, 0);
+
+    let report = build_pr_test_report("abc1234", true, suggestions, created, below, capped);
+    let skipped = post_pr_comment(&report, 77, Some(&tracker)).await.unwrap();
+    assert!(skipped.is_none());
+}

@@ -956,10 +956,12 @@ dependencies = [
  "inquire",
  "issuefox-core",
  "owo-colors",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]
