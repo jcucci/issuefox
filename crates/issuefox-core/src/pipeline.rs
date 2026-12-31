@@ -1,14 +1,18 @@
 use std::path::Path;
 
 use anyhow::Result;
+use tracing::warn;
 
 use crate::agent::scout::{ScoutParams, run_scout};
-use crate::agent::skeptic::run_skeptic;
+use crate::agent::skeptic::{SkepticParams, run_skeptic};
+use crate::agent::{ScanBudget, StageUsageError};
 use crate::catalog::{
-    ModelInfo, curated_models, estimate_run_cost, find_model_info, list_models_from_catalog,
-    load_cached_catalog, lookup_cached_model_info, resolve_runtime_models_with_catalog,
+    ModelInfo, curated_models, estimate_run_cost_with_fallback, find_model_info,
+    find_model_pricing_with_fallback, list_models_from_catalog, load_cached_catalog,
+    lookup_cached_model_info, resolve_runtime_models_with_catalog,
 };
-use crate::config::{Config, ProviderConfig};
+use crate::ci::{format_cost_usd, format_token_usage_summary};
+use crate::config::{Config, ProviderConfig, ThinkingLevel};
 use crate::git::{CodeScope, ScopeSelection, collect_scope};
 use crate::llm::{TokenUsage, build_provider};
 use crate::scoring::{FilterOptions, ScoredSuggestion, combine_and_filter};
@@ -147,6 +151,8 @@ pub enum ProgressEvent {
         provider: String,
         scout_model: String,
         scorer_model: String,
+        scout_thinking_level: Option<ThinkingLevel>,
+        scorer_thinking_level: Option<ThinkingLevel>,
     },
     ToolsAutoDisabled {
         model: String,
@@ -167,9 +173,23 @@ pub enum ProgressEvent {
     RunningScout {
         model: String,
     },
+    BudgetReached {
+        stage: String,
+        reason: String,
+        token_usage: TokenUsage,
+        estimated_cost_usd: Option<f64>,
+    },
     RunningSkeptic {
         model: String,
         candidate_count: usize,
+    },
+    StageFailed {
+        stage: String,
+        model: String,
+        turns_completed: usize,
+        token_usage: TokenUsage,
+        estimated_cost_usd: Option<f64>,
+        error: String,
     },
     Completed {
         suggestion_count: usize,
@@ -197,6 +217,7 @@ pub struct ScanPipelineOutput {
     pub scout_usage: TokenUsage,
     pub skeptic_usage: TokenUsage,
     pub estimated_cost_usd: Option<f64>,
+    pub budget_guard_note: Option<String>,
     pub empty_scope: bool,
 }
 
@@ -242,11 +263,12 @@ where
             scout_usage: TokenUsage::default(),
             skeptic_usage: TokenUsage::default(),
             estimated_cost_usd: None,
+            budget_guard_note: None,
             empty_scope: true,
         });
     }
 
-    let (scout_model, scorer_model, resolved_catalog, model_info) =
+    let (scout_model, scorer_model, resolved_catalog, stale_cached_models, model_info) =
         if cfg.provider.wants_dynamic_latest() {
             let (scout, scorer, models) = resolve_runtime_models_with_catalog(&cfg.provider).await;
             let primary = find_model_info(&models, &scout).cloned();
@@ -268,7 +290,7 @@ where
                 None
             };
             let merged = merge_model_metadata(primary, fallback);
-            (scout, scorer, Some(models), merged)
+            (scout, scorer, Some(models), None, merged)
         } else {
             let scout = cfg.provider.resolved_model();
             let scorer = cfg.provider.resolved_scorer_model();
@@ -282,24 +304,24 @@ where
             .ok()
             .flatten();
 
-            let (fresh_models, info) = match cached {
+            let (fresh_models, stale_models, info) = match cached {
                 Some(cached) => {
                     let info = find_model_info(&cached.models, &scout)
                         .cloned()
                         .or_else(|| find_model_info(&curated_models(kind), &scout).cloned());
-                    let fresh_models = if cached.fresh {
-                        Some(cached.models)
+                    if cached.fresh {
+                        (Some(cached.models), None, info)
                     } else {
-                        None
-                    };
-                    (fresh_models, info)
+                        (None, Some(cached.models), info)
+                    }
                 }
                 None => (
+                    None,
                     None,
                     find_model_info(&curated_models(kind), &scout).cloned(),
                 ),
             };
-            (scout, scorer, fresh_models, info)
+            (scout, scorer, fresh_models, stale_models, info)
         };
 
     let adjustments = resolve_model_adjustments(&cfg.provider, model_info.as_ref());
@@ -307,10 +329,15 @@ where
         scope.clamp_to_budget(adjustments.max_context_chars);
     }
 
+    let scout_thinking = cfg.provider.effective_thinking_level(&scout_model);
+    let scorer_thinking = cfg.provider.effective_scorer_thinking_level(&scorer_model);
+
     on_progress(ProgressEvent::ModelsResolved {
         provider: cfg.provider.kind.as_str().to_string(),
         scout_model: scout_model.clone(),
         scorer_model: scorer_model.clone(),
+        scout_thinking_level: scout_thinking,
+        scorer_thinking_level: scorer_thinking,
     });
 
     if adjustments.tools_auto_disabled {
@@ -374,10 +401,23 @@ where
     let provider = build_provider(&cfg.provider)?;
     let max_candidates = (cfg.scan.max_suggestions * 2).clamp(4, 12);
 
+    let pre_run_catalog = resolved_catalog
+        .as_deref()
+        .or(stale_cached_models.as_deref())
+        .unwrap_or(&[]);
+    let scout_pricing =
+        find_model_pricing_with_fallback(pre_run_catalog, cfg.provider.kind, &scout_model);
+    let scorer_pricing =
+        find_model_pricing_with_fallback(pre_run_catalog, cfg.provider.kind, &scorer_model);
+    let budget = ScanBudget {
+        max_total_tokens: cfg.provider.max_total_tokens,
+        max_cost_usd: cfg.provider.max_cost_usd,
+    };
+
     on_progress(ProgressEvent::RunningScout {
         model: scout_model.clone(),
     });
-    let scout_out = run_scout(
+    let scout_out = match run_scout(
         provider.as_ref(),
         &ScoutParams {
             repo_root: opts.repo_root,
@@ -386,27 +426,115 @@ where
             dismissals: &dismissals,
             focus: &cfg.scan.default_focus,
             model: &scout_model,
-            thinking_level: cfg.provider.resolved_thinking_level(),
+            thinking_level: scout_thinking,
             supports_tools: adjustments.supports_tools,
             max_tool_turns: cfg.provider.max_tool_turns,
             max_candidates,
+            pricing: scout_pricing,
+            budget,
         },
     )
-    .await?;
+    .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let (turns_completed, token_usage, estimated_cost_usd) =
+                if let Some(stage_err) = err.downcast_ref::<StageUsageError>() {
+                    (
+                        stage_err.turns_completed,
+                        stage_err.usage,
+                        stage_err.estimated_cost_usd,
+                    )
+                } else {
+                    (0, TokenUsage::default(), None)
+                };
+            on_progress(ProgressEvent::StageFailed {
+                stage: "scout".to_string(),
+                model: scout_model.clone(),
+                turns_completed,
+                token_usage,
+                estimated_cost_usd,
+                error: format!("{err:#}"),
+            });
+            return Err(err);
+        }
+    };
+
+    let budget_guard_note = scout_out.budget_breach.as_ref().map(|breach| {
+        let scout_cost = (!scout_out.usage.is_empty())
+            .then(|| scout_pricing.map(|p| p.estimate_cost(scout_out.usage)))
+            .flatten();
+        let note = format!("Stopped tool exploration early ({breach})");
+        on_progress(ProgressEvent::BudgetReached {
+            stage: "scout".to_string(),
+            reason: note.clone(),
+            token_usage: scout_out.usage,
+            estimated_cost_usd: scout_cost,
+        });
+        note
+    });
 
     on_progress(ProgressEvent::RunningSkeptic {
         model: scorer_model.clone(),
         candidate_count: scout_out.candidates.len(),
     });
-    let skeptic_out = run_skeptic(
+    let skeptic_out = match run_skeptic(
         provider.as_ref(),
-        &scorer_model,
-        cfg.provider.resolved_scorer_thinking_level(),
-        &scout_out.candidates,
-        &existing_issues,
-        &dismissals,
+        &SkepticParams {
+            model: &scorer_model,
+            thinking_level: scorer_thinking,
+            candidates: &scout_out.candidates,
+            issues: &existing_issues,
+            dismissals: &dismissals,
+            pricing: scorer_pricing,
+        },
     )
-    .await?;
+    .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let (skeptic_turns, skeptic_usage) =
+                if let Some(stage_err) = err.downcast_ref::<StageUsageError>() {
+                    (stage_err.turns_completed, stage_err.usage)
+                } else {
+                    (0, TokenUsage::default())
+                };
+            let combined_usage = scout_out.usage + skeptic_usage;
+            let combined_cost = estimate_run_cost_with_fallback(
+                pre_run_catalog,
+                cfg.provider.kind,
+                &scout_model,
+                scout_out.usage,
+                &scorer_model,
+                skeptic_usage,
+            );
+            if !scout_out.usage.is_empty() {
+                warn!(
+                    stage = "skeptic",
+                    scout_model = %scout_model,
+                    scorer_model = %scorer_model,
+                    input_tokens = combined_usage.input_tokens,
+                    output_tokens = combined_usage.output_tokens,
+                    thoughts_tokens = combined_usage.thoughts_tokens,
+                    cached_input_tokens = combined_usage.cached_input_tokens,
+                    total_tokens = combined_usage.total_tokens(),
+                    estimated_cost_usd = combined_cost,
+                    usage_summary = %format_token_usage_summary(combined_usage),
+                    cost_summary = %combined_cost.map(format_cost_usd).unwrap_or_else(|| "unknown".into()),
+                    "Pipeline failed during Stage 2 (Skeptic); combined accumulated token usage across Stage 1 + Stage 2"
+                );
+            }
+            on_progress(ProgressEvent::StageFailed {
+                stage: "skeptic".to_string(),
+                model: scorer_model.clone(),
+                turns_completed: skeptic_turns,
+                token_usage: combined_usage,
+                estimated_cost_usd: combined_cost,
+                error: format!("{err:#}"),
+            });
+            return Err(err);
+        }
+    };
 
     let token_usage = scout_out.usage + skeptic_out.usage;
     let catalog_models = if token_usage.is_empty() {
@@ -419,8 +547,9 @@ where
     } else {
         Vec::new()
     };
-    let estimated_cost_usd = estimate_run_cost(
+    let estimated_cost_usd = estimate_run_cost_with_fallback(
         &catalog_models,
+        cfg.provider.kind,
         &scout_model,
         scout_out.usage,
         &scorer_model,
@@ -457,6 +586,7 @@ where
         scout_usage: scout_out.usage,
         skeptic_usage: skeptic_out.usage,
         estimated_cost_usd,
+        budget_guard_note,
         empty_scope: false,
     })
 }
@@ -544,7 +674,7 @@ mod tests {
         assert_eq!(recommended_max_context_chars(32_768), Some(98_304));
         assert_eq!(recommended_max_context_chars(128_000), Some(384_000));
 
-        // Default 120,000 exceeds 75% of 8,192 * 4 (24,576) -> clamped
+        // Default 80,000 exceeds 75% of 8,192 * 4 (24,576) -> clamped
         let cfg = ProviderConfig::default();
         let small_model = sample_model(Some(true), Some(8_192));
         let adj = resolve_model_adjustments(&cfg, Some(&small_model));
@@ -553,7 +683,7 @@ mod tests {
             adj.context_clamped,
             Some(ContextClampInfo {
                 context_window: 8_192,
-                configured_chars: 120_000,
+                configured_chars: 80_000,
                 clamped_chars: 24_576,
             })
         );
@@ -570,7 +700,7 @@ mod tests {
         // Large context window -> no clamp
         let large_model = sample_model(Some(true), Some(200_000));
         let adj_large = resolve_model_adjustments(&cfg, Some(&large_model));
-        assert_eq!(adj_large.max_context_chars, 120_000);
+        assert_eq!(adj_large.max_context_chars, 80_000);
         assert_eq!(adj_large.context_clamped, None);
 
         // Missing or zero context window -> no clamp

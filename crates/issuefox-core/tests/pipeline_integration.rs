@@ -238,6 +238,8 @@ async fn end_to_end_pipeline_with_tool_call_scoring_and_ci_creation() {
             token_usage: TokenUsage {
                 input_tokens: 1500,
                 output_tokens: 300,
+                thoughts_tokens: 0,
+                cached_input_tokens: 0,
             },
             estimated_cost_usd: None,
         }
@@ -247,6 +249,8 @@ async fn end_to_end_pipeline_with_tool_call_scoring_and_ci_creation() {
         TokenUsage {
             input_tokens: 1200,
             output_tokens: 200,
+            thoughts_tokens: 0,
+            cached_input_tokens: 0,
         }
     );
     assert_eq!(
@@ -254,6 +258,8 @@ async fn end_to_end_pipeline_with_tool_call_scoring_and_ci_creation() {
         TokenUsage {
             input_tokens: 300,
             output_tokens: 100,
+            thoughts_tokens: 0,
+            cached_input_tokens: 0,
         }
     );
     assert_eq!(
@@ -261,6 +267,8 @@ async fn end_to_end_pipeline_with_tool_call_scoring_and_ci_creation() {
         TokenUsage {
             input_tokens: 1500,
             output_tokens: 300,
+            thoughts_tokens: 0,
+            cached_input_tokens: 0,
         }
     );
     assert_eq!(out.estimated_cost_usd, None);
@@ -297,6 +305,7 @@ async fn end_to_end_pipeline_with_tool_call_scoring_and_ci_creation() {
         capped_by_max_create: capped,
         token_usage: out.token_usage,
         estimated_cost_usd: out.estimated_cost_usd,
+        budget_guard_note: out.budget_guard_note,
     };
     let md = render_markdown(&report);
     assert!(md.contains("Prime Bot Snack"));
@@ -454,6 +463,8 @@ async fn pipeline_recovers_from_429_and_computes_models_dev_cost_estimate() {
         TokenUsage {
             input_tokens: 12_000,
             output_tokens: 1_500,
+            thoughts_tokens: 0,
+            cached_input_tokens: 0,
         }
     );
     // Scout: (10_000 * 4 + 1_000 * 16) / 1e6 = 0.056
@@ -475,6 +486,7 @@ async fn pipeline_recovers_from_429_and_computes_models_dev_cost_estimate() {
         capped_by_max_create: 0,
         token_usage: out.token_usage,
         estimated_cost_usd: out.estimated_cost_usd,
+        budget_guard_note: out.budget_guard_note,
     };
     let md = render_markdown(&report);
     assert!(md.contains("**Token usage:** 12,000 input / 1,500 output (13,500 total)"));
@@ -619,6 +631,7 @@ async fn sticky_pr_comment_create_then_update_in_ci_mode() {
         capped_by_max_create: capped,
         token_usage: TokenUsage::default(),
         estimated_cost_usd: None,
+        budget_guard_note: None,
     };
 
     let comment_v1 = post_pr_comment(&report_v1, 42, Some(&tracker))
@@ -642,6 +655,7 @@ async fn sticky_pr_comment_create_then_update_in_ci_mode() {
         capped_by_max_create: 0,
         token_usage: TokenUsage::default(),
         estimated_cost_usd: None,
+        budget_guard_note: None,
     };
 
     let comment_v2 = post_pr_comment(&report_v2, 42, Some(&tracker))
@@ -818,14 +832,15 @@ async fn pipeline_applies_default_gemini_headroom_and_reports_truncated_finish_r
         .mount(&gemini_server)
         .await;
 
-    // Default thinking_level = None on gemini-4-neon must still grant reasoning headroom (20480)
-    // and surface finish_reason when JSON is truncated.
+    // Default thinking_level = None on gemini-4-neon bounds thinking to MEDIUM (12288)
+    // and surfaces finish_reason + StageFailed telemetry when JSON is truncated.
     Mock::given(method("POST"))
         .and(path("/v1beta/models/gemini-4-neon:generateContent"))
         .and(header("x-goog-api-key", env!("CARGO_PKG_NAME")))
         .and(body_partial_json(json!({
             "generationConfig": {
-                "maxOutputTokens": 20480
+                "maxOutputTokens": 12288,
+                "thinkingConfig": { "thinkingLevel": "MEDIUM" }
             }
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -834,7 +849,13 @@ async fn pipeline_applies_default_gemini_headroom_and_reports_truncated_finish_r
                     "parts": [{ "text": "{\"candidates\": [{\"id\": \"c1\"" }]
                 },
                 "finishReason": "MAX_TOKENS"
-            }]
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 12000,
+                "cachedContentTokenCount": 4000,
+                "candidatesTokenCount": 200,
+                "thoughtsTokenCount": 8000
+            }
         })))
         .expect(1)
         .mount(&gemini_server)
@@ -855,6 +876,7 @@ async fn pipeline_applies_default_gemini_headroom_and_reports_truncated_finish_r
         ..Config::default()
     };
 
+    let mut events = Vec::new();
     let err = run_scan_pipeline(
         &ScanPipelineOptions {
             repo_root: dir.path(),
@@ -863,7 +885,7 @@ async fn pipeline_applies_default_gemini_headroom_and_reports_truncated_finish_r
             fetch_existing_issues: false,
             tracker: None,
         },
-        |_| {},
+        |ev| events.push(ev),
     )
     .await
     .err()
@@ -874,6 +896,21 @@ async fn pipeline_applies_default_gemini_headroom_and_reports_truncated_finish_r
         msg.contains("finish_reason: MAX_TOKENS"),
         "expected finish_reason in Scout JSON error, got: {msg}"
     );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ProgressEvent::StageFailed {
+            stage,
+            turns_completed: 1,
+            token_usage: TokenUsage {
+                input_tokens: 12_000,
+                output_tokens: 8_200,
+                thoughts_tokens: 8_000,
+                cached_input_tokens: 4_000,
+            },
+            estimated_cost_usd: Some(_),
+            ..
+        } if stage == "scout"
+    )));
 }
 
 #[tokio::test]
@@ -1477,4 +1514,186 @@ async fn end_to_end_pipeline_works_with_gitlab_and_linear_trackers() {
             .unwrap()
             .is_some()
     );
+}
+
+fn init_unwrap_demo_repo() -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.email", "dev@example.com"]);
+    git(dir.path(), &["config", "user.name", "Dev"]);
+
+    std::fs::write(dir.path().join("app.rs"), "pub fn run() {}\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "init"]);
+
+    std::fs::write(
+        dir.path().join("app.rs"),
+        "pub fn run() { let _ = \"x\".parse::<u32>().unwrap(); }\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "add unwrap"]);
+    dir
+}
+
+async fn mount_budgeted_gemini_mocks(gemini_server: &MockServer) {
+    use wiremock::matchers::{body_partial_json, header};
+
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(gemini_server)
+        .await;
+
+    // Turn 1 of Scout: bounded default MEDIUM thinking, returns a tool call that exceeds $0.10.
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-4-neon:generateContent"))
+        .and(header("x-goog-api-key", env!("CARGO_PKG_NAME")))
+        .and(body_partial_json(json!({
+            "generationConfig": {
+                "maxOutputTokens": 12288,
+                "thinkingConfig": { "thinkingLevel": "MEDIUM" }
+            }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "functionCall": { "name": "read_file", "args": { "path": "app.rs" } }
+                    }]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 30000,
+                "cachedContentTokenCount": 10000,
+                "candidatesTokenCount": 100,
+                "thoughtsTokenCount": 4900
+            }
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(gemini_server)
+        .await;
+
+    // Turn 2 of Scout: budget guard stopped further tool turns -> toolConfig NONE forced synthesis.
+    let candidate_json = serde_json::to_string(&json!({
+        "candidates": [{
+            "id": "c1",
+            "title": "Avoid unwrap in run()",
+            "category": "bugs",
+            "summary": "run() panics via unwrap().",
+            "why_it_matters": "Avoid panics.",
+            "evidence": ["app.rs:1 (run)"],
+            "acceptance_criteria": ["Return Result"],
+            "related_issue": null
+        }]
+    }))
+    .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-4-neon:generateContent"))
+        .and(header("x-goog-api-key", env!("CARGO_PKG_NAME")))
+        .and(body_partial_json(json!({
+            "toolConfig": { "functionCallingConfig": { "mode": "NONE" } }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": candidate_json }] },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 32000,
+                "cachedContentTokenCount": 28000,
+                "candidatesTokenCount": 300,
+                "thoughtsTokenCount": 1700
+            }
+        })))
+        .expect(1)
+        .mount(gemini_server)
+        .await;
+
+    // Stage 2 (Skeptic): bounded default LOW thinking, returns HTTP 402 Payment Required.
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-4-hydrogen:generateContent"))
+        .and(header("x-goog-api-key", env!("CARGO_PKG_NAME")))
+        .and(body_partial_json(json!({
+            "generationConfig": {
+                "maxOutputTokens": 7168,
+                "thinkingConfig": { "thinkingLevel": "LOW" }
+            }
+        })))
+        .respond_with(ResponseTemplate::new(402).set_body_string("Payment Required"))
+        .expect(1)
+        .mount(gemini_server)
+        .await;
+}
+
+#[tokio::test]
+async fn pipeline_bounds_default_gemini_thinking_enforces_budget_and_reports_stage2_failure_cost() {
+    let dir = init_unwrap_demo_repo();
+    let gemini_server = MockServer::start().await;
+    mount_budgeted_gemini_mocks(&gemini_server).await;
+
+    let config = Config {
+        provider: ProviderConfig {
+            kind: ProviderKind::Antigravity,
+            thinking_level: None,
+            scorer_thinking_level: None,
+            max_tool_turns: 4,
+            max_cost_usd: Some(0.10),
+            base_url: Some(gemini_server.uri()),
+            api_key_env: Some("CARGO_PKG_NAME".into()),
+            timeout_secs: 30,
+            catalog_url: format!("{}/api.json", gemini_server.uri()),
+            ..ProviderConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let mut events = Vec::new();
+    let err = run_scan_pipeline(
+        &ScanPipelineOptions {
+            repo_root: dir.path(),
+            config: &config,
+            scope: ScopeSelection::Range("HEAD~1..HEAD".into()),
+            fetch_existing_issues: false,
+            tracker: None,
+        },
+        |ev| events.push(ev),
+    )
+    .await
+    .err()
+    .expect("Stage 2 402 error should fail pipeline");
+
+    assert!(format!("{err:#}").contains("402"), "{err:#}");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ProgressEvent::ModelsResolved {
+            scout_thinking_level: Some(ThinkingLevel::Medium),
+            scorer_thinking_level: Some(ThinkingLevel::Low),
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ProgressEvent::BudgetReached {
+            stage,
+            estimated_cost_usd: Some(c),
+            ..
+        } if stage == "scout" && *c > 0.10
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ProgressEvent::StageFailed {
+            stage,
+            token_usage: TokenUsage {
+                input_tokens: 62_000,
+                output_tokens: 7_000,
+                thoughts_tokens: 6_600,
+                cached_input_tokens: 38_000,
+            },
+            estimated_cost_usd: Some(c),
+            ..
+        } if stage == "skeptic" && *c > 0.15
+    )));
 }

@@ -61,6 +61,7 @@ struct GeminiUsageMetadata {
     prompt_token_count: Option<u64>,
     candidates_token_count: Option<u64>,
     thoughts_token_count: Option<u64>,
+    cached_content_token_count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,7 +98,7 @@ struct GeminiFunctionCall {
     args: Value,
 }
 
-fn is_default_thinking_model(model: &str) -> bool {
+pub(crate) fn is_default_thinking_model(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     let lower = lower.strip_prefix("models/").unwrap_or(&lower);
     // Gemini 2.5+/3+/4+ and explicit reasoning models think by default (and support up to
@@ -113,6 +114,19 @@ fn is_default_thinking_model(model: &str) -> bool {
         || lower.contains("orchestrator")
 }
 
+fn effective_thinking_level(
+    model: &str,
+    requested_level: Option<ThinkingLevel>,
+    mode: ThinkingConfigMode,
+) -> Option<ThinkingLevel> {
+    match mode {
+        ThinkingConfigMode::Requested => requested_level
+            .or_else(|| is_default_thinking_model(model).then_some(ThinkingLevel::Medium)),
+        ThinkingConfigMode::FallbackLow => Some(ThinkingLevel::Low),
+        ThinkingConfigMode::Omit => None,
+    }
+}
+
 fn effective_max_output_tokens(
     model: &str,
     base_max_tokens: u32,
@@ -122,7 +136,7 @@ fn effective_max_output_tokens(
     match mode {
         ThinkingConfigMode::Requested => {
             if requested_level.is_none() && is_default_thinking_model(model) {
-                ThinkingLevel::output_token_budget(Some(ThinkingLevel::High), base_max_tokens)
+                ThinkingLevel::output_token_budget(Some(ThinkingLevel::Medium), base_max_tokens)
                     .min(GEMINI_REASONING_MAX_OUTPUT_CAP)
                     .max(base_max_tokens)
             } else {
@@ -140,7 +154,7 @@ fn effective_max_output_tokens(
             if matches!(requested_level, None | Some(ThinkingLevel::Off))
                 && is_default_thinking_model(model)
             {
-                ThinkingLevel::output_token_budget(Some(ThinkingLevel::High), base_max_tokens)
+                ThinkingLevel::output_token_budget(Some(ThinkingLevel::Medium), base_max_tokens)
                     .min(GEMINI_REASONING_MAX_OUTPUT_CAP)
                     .max(base_max_tokens)
             } else {
@@ -275,11 +289,7 @@ impl GeminiProvider {
             }
         }
 
-        let effective_level = match mode {
-            ThinkingConfigMode::Requested => req.thinking_level,
-            ThinkingConfigMode::FallbackLow => Some(ThinkingLevel::Low),
-            ThinkingConfigMode::Omit => None,
-        };
+        let effective_level = effective_thinking_level(&req.model, req.thinking_level, mode);
         let max_output_tokens =
             effective_max_output_tokens(&req.model, req.max_tokens, req.thinking_level, mode);
 
@@ -360,9 +370,12 @@ impl LlmProvider for GeminiProvider {
             self.base_url, req.model
         );
 
-        let cache_key = req
-            .thinking_level
-            .map(|level| (req.model.to_ascii_lowercase(), level));
+        let effective_requested = effective_thinking_level(
+            &req.model,
+            req.thinking_level,
+            ThinkingConfigMode::Requested,
+        );
+        let cache_key = effective_requested.map(|level| (req.model.to_ascii_lowercase(), level));
         let mut mode = cache_key
             .as_ref()
             .and_then(|key| {
@@ -381,7 +394,8 @@ impl LlmProvider for GeminiProvider {
 
             if resp.status() == StatusCode::BAD_REQUEST {
                 let err_body = resp.text().await.unwrap_or_default();
-                if let Some(next_mode) = next_thinking_fallback(mode, req.thinking_level, &err_body)
+                if let Some(next_mode) =
+                    next_thinking_fallback(mode, effective_requested, &err_body)
                 {
                     warn!(
                         model = %req.model,
@@ -454,6 +468,10 @@ impl LlmProvider for GeminiProvider {
             }
         }
 
+        let prompt_tokens = parsed
+            .usage_metadata
+            .as_ref()
+            .and_then(|u| u.prompt_token_count);
         let thoughts_tokens = parsed
             .usage_metadata
             .as_ref()
@@ -462,21 +480,29 @@ impl LlmProvider for GeminiProvider {
             .usage_metadata
             .as_ref()
             .and_then(|u| u.candidates_token_count);
+        let cached_input_tokens = parsed
+            .usage_metadata
+            .as_ref()
+            .and_then(|u| u.cached_content_token_count);
 
         let usage = parsed.usage_metadata.and_then(|u| {
             if u.prompt_token_count.is_none()
                 && u.candidates_token_count.is_none()
                 && u.thoughts_token_count.is_none()
+                && u.cached_content_token_count.is_none()
             {
                 None
             } else {
+                let thoughts = u.thoughts_token_count.unwrap_or(0);
                 let output_tokens = u
                     .candidates_token_count
                     .unwrap_or(0)
-                    .saturating_add(u.thoughts_token_count.unwrap_or(0));
+                    .saturating_add(thoughts);
                 Some(TokenUsage {
                     input_tokens: u.prompt_token_count.unwrap_or(0),
                     output_tokens,
+                    thoughts_tokens: thoughts,
+                    cached_input_tokens: u.cached_content_token_count.unwrap_or(0),
                 })
             }
         });
@@ -491,6 +517,8 @@ impl LlmProvider for GeminiProvider {
                 finish_reason = finish_reason.as_deref().unwrap_or("none"),
                 finish_message = finish_message.as_deref().unwrap_or(""),
                 block_reason = block_reason.as_deref().unwrap_or("none"),
+                prompt_tokens = prompt_tokens.unwrap_or(0),
+                cached_input_tokens = cached_input_tokens.unwrap_or(0),
                 thoughts_tokens = thoughts_tokens.unwrap_or(0),
                 candidates_tokens = candidates_tokens.unwrap_or(0),
                 max_output_tokens = effective_max_tokens,
@@ -605,6 +633,7 @@ mod tests {
                 }],
                 "usageMetadata": {
                     "promptTokenCount": 410,
+                    "cachedContentTokenCount": 160,
                     "candidatesTokenCount": 62,
                     "thoughtsTokenCount": 128,
                     "totalTokenCount": 600
@@ -637,6 +666,8 @@ mod tests {
             Some(TokenUsage {
                 input_tokens: 410,
                 output_tokens: 190,
+                thoughts_tokens: 128,
+                cached_input_tokens: 160,
             })
         );
 
@@ -707,6 +738,8 @@ mod tests {
             Some(TokenUsage {
                 input_tokens: 150,
                 output_tokens: 30,
+                thoughts_tokens: 0,
+                cached_input_tokens: 0,
             })
         );
     }
@@ -725,8 +758,28 @@ mod tests {
             thinking_level,
         };
 
-        let unset = provider.build_payload(&make_req("gemini-4-neon", None));
-        assert!(unset["generationConfig"].get("thinkingConfig").is_none());
+        // Unset thinking on default-thinking Gemini 4 models bounds thinking to MEDIUM.
+        let unset_reasoning = provider.build_payload(&make_req("gemini-4-neon", None));
+        assert_eq!(
+            unset_reasoning["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "MEDIUM" })
+        );
+        assert_eq!(
+            unset_reasoning["generationConfig"]["maxOutputTokens"],
+            json!(2048 + 8192)
+        );
+
+        // Non-thinking Gemini models omit thinkingConfig and keep base maxOutputTokens.
+        let unset_non_thinking = provider.build_payload(&make_req("gemini-2.0-flash", None));
+        assert!(
+            unset_non_thinking["generationConfig"]
+                .get("thinkingConfig")
+                .is_none()
+        );
+        assert_eq!(
+            unset_non_thinking["generationConfig"]["maxOutputTokens"],
+            json!(2048)
+        );
 
         for (level, expected) in [
             (ThinkingLevel::Off, "MINIMAL"),
@@ -832,7 +885,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adds_default_output_token_headroom_for_reasoning_models_when_thinking_unset() {
+    async fn adds_bounded_default_thinking_and_headroom_for_reasoning_models_when_unset() {
         let server = MockServer::start().await;
 
         Mock::given(method("POST"))
@@ -840,7 +893,8 @@ mod tests {
             .and(header("x-goog-api-key", "gkey"))
             .and(body_partial_json(json!({
                 "generationConfig": {
-                    "maxOutputTokens": 20480
+                    "maxOutputTokens": 12288,
+                    "thinkingConfig": { "thinkingLevel": "MEDIUM" }
                 }
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({

@@ -31,15 +31,40 @@ pub enum CatalogSource {
 pub struct ModelPricing {
     pub input_per_million: f64,
     pub output_per_million: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_million: Option<f64>,
 }
 
 impl ModelPricing {
+    pub const fn new(
+        input_per_million: f64,
+        output_per_million: f64,
+        cache_read_per_million: Option<f64>,
+    ) -> Self {
+        Self {
+            input_per_million,
+            output_per_million,
+            cache_read_per_million,
+        }
+    }
+
     pub fn estimate_cost(&self, usage: TokenUsage) -> f64 {
-        (usage.input_tokens as f64 * self.input_per_million
+        let cached_input = usage.cached_input_tokens.min(usage.input_tokens);
+        let uncached_input = usage.input_tokens.saturating_sub(cached_input);
+        let cache_rate = self
+            .cache_read_per_million
+            .unwrap_or(self.input_per_million);
+        (uncached_input as f64 * self.input_per_million
+            + cached_input as f64 * cache_rate
             + usage.output_tokens as f64 * self.output_per_million)
             / 1_000_000.0
     }
 }
+
+const GEMINI_4_NEON_PRICING: ModelPricing = ModelPricing::new(3.0, 15.0, Some(0.15));
+const GEMINI_4_CARBON_PRICING: ModelPricing = ModelPricing::new(4.0, 20.0, Some(0.20));
+const GEMINI_4_HYDROGEN_PRICING: ModelPricing = ModelPricing::new(1.5, 7.5, Some(0.075));
+const GEMINI_3_8_FLASH_PRICING: ModelPricing = ModelPricing::new(1.5, 7.5, Some(0.075));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -77,7 +102,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scout (default)".into()),
-                pricing: None,
+                pricing: Some(GEMINI_4_NEON_PRICING),
             },
             ModelInfo {
                 id: "gemini-4-carbon".into(),
@@ -89,7 +114,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scout".into()),
-                pricing: None,
+                pricing: Some(GEMINI_4_CARBON_PRICING),
             },
             ModelInfo {
                 id: "gemini-4-hydrogen".into(),
@@ -101,7 +126,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scorer (default)".into()),
-                pricing: None,
+                pricing: Some(GEMINI_4_HYDROGEN_PRICING),
             },
             ModelInfo {
                 id: "gemini-pro-orchestrator".into(),
@@ -127,7 +152,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("scout (default)".into()),
-                pricing: None,
+                pricing: Some(GEMINI_4_HYDROGEN_PRICING),
             },
             ModelInfo {
                 id: "gemini-4-neon".into(),
@@ -139,7 +164,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("deep scout".into()),
-                pricing: None,
+                pricing: Some(GEMINI_4_NEON_PRICING),
             },
             ModelInfo {
                 id: "gemini-4-carbon".into(),
@@ -151,7 +176,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("deep scout".into()),
-                pricing: None,
+                pricing: Some(GEMINI_4_CARBON_PRICING),
             },
             ModelInfo {
                 id: "gemini-3.8-flash".into(),
@@ -163,7 +188,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(false),
                 release_date: Some("2026-09".into()),
                 recommended_role: Some("scorer (default)".into()),
-                pricing: None,
+                pricing: Some(GEMINI_3_8_FLASH_PRICING),
             },
         ],
         ProviderKind::Anthropic => vec![
@@ -265,7 +290,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<ModelInfo> {
                 reasoning: Some(true),
                 release_date: Some("2026-11".into()),
                 recommended_role: Some("deep scout".into()),
-                pricing: None,
+                pricing: Some(GEMINI_4_NEON_PRICING),
             },
             ModelInfo {
                 id: "openai/gpt-6.2-sol".into(),
@@ -630,11 +655,59 @@ pub struct CachedCatalog {
     pub fresh: bool,
 }
 
+fn strip_models_prefix(id: &str) -> &str {
+    if id.len() >= 7 && id[..7].eq_ignore_ascii_case("models/") {
+        &id[7..]
+    } else {
+        id
+    }
+}
+
+fn strip_provider_prefix(id: &str) -> Option<&str> {
+    let stripped = strip_models_prefix(id);
+    stripped.split_once('/').map(|(_, bare)| bare)
+}
+
+fn normalize_catalog_model_id(kind: ProviderKind, provider_key: &str, raw_id: &str) -> String {
+    let stripped = strip_models_prefix(raw_id);
+    if matches!(kind, ProviderKind::Antigravity | ProviderKind::Gemini) {
+        let prefix = format!("{provider_key}/");
+        if stripped.len() >= prefix.len() && stripped[..prefix.len()].eq_ignore_ascii_case(&prefix)
+        {
+            return stripped[prefix.len()..].to_string();
+        }
+    }
+    stripped.to_string()
+}
+
 pub fn find_model_info<'a>(models: &'a [ModelInfo], model_id: &str) -> Option<&'a ModelInfo> {
-    models
+    if let Some(exact) = models.iter().find(|m| m.id == model_id) {
+        return Some(exact);
+    }
+    if let Some(ci) = models.iter().find(|m| m.id.eq_ignore_ascii_case(model_id)) {
+        return Some(ci);
+    }
+
+    let target = strip_models_prefix(model_id);
+    if let Some(found) = models
         .iter()
-        .find(|m| m.id == model_id)
-        .or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(model_id)))
+        .find(|m| strip_models_prefix(&m.id).eq_ignore_ascii_case(target))
+    {
+        return Some(found);
+    }
+
+    // Match provider-prefixed IDs (e.g. "google/gemini-4-neon" <-> "gemini-4-neon") without
+    // cross-matching two different explicit provider prefixes (e.g. "openai/x" vs "anthropic/x").
+    let target_bare = strip_provider_prefix(target);
+    models.iter().find(|m| {
+        let candidate = strip_models_prefix(&m.id);
+        let candidate_bare = strip_provider_prefix(candidate);
+        match (target_bare, candidate_bare) {
+            (None, Some(cb)) => cb.eq_ignore_ascii_case(target),
+            (Some(tb), None) => candidate.eq_ignore_ascii_case(tb),
+            _ => false,
+        }
+    })
 }
 
 /// Loads parsed `models.dev.json` entries from the local disk cache (fresh or stale) without
@@ -678,6 +751,19 @@ pub fn find_model_pricing(models: &[ModelInfo], model_id: &str) -> Option<ModelP
     find_model_info(models, model_id).and_then(|m| m.pricing)
 }
 
+/// Looks up pricing from `models` first, falling back to curated baseline pricing for `kind`
+/// whenever the catalog is empty, offline/cache-cold, or omits pricing for `model_id`.
+pub fn find_model_pricing_with_fallback(
+    models: &[ModelInfo],
+    kind: ProviderKind,
+    model_id: &str,
+) -> Option<ModelPricing> {
+    find_model_pricing(models, model_id).or_else(|| {
+        let curated = curated_models(kind);
+        find_model_pricing(&curated, model_id)
+    })
+}
+
 /// Estimates total USD cost across Scout and Skeptic stages using per-model catalog pricing.
 /// Returns `None` if no tokens were reported or pricing is missing for a stage with non-zero usage.
 pub fn estimate_run_cost(
@@ -698,6 +784,33 @@ pub fn estimate_run_cost(
     }
     if !skeptic_usage.is_empty() {
         let pricing = find_model_pricing(models, scorer_model)?;
+        total += pricing.estimate_cost(skeptic_usage);
+    }
+
+    Some(total)
+}
+
+/// Estimates total USD cost across Scout and Skeptic stages, falling back to curated
+/// baseline pricing for `kind` whenever `models` lacks an entry or `cost` block for a model.
+pub fn estimate_run_cost_with_fallback(
+    models: &[ModelInfo],
+    kind: ProviderKind,
+    scout_model: &str,
+    scout_usage: TokenUsage,
+    scorer_model: &str,
+    skeptic_usage: TokenUsage,
+) -> Option<f64> {
+    if scout_usage.is_empty() && skeptic_usage.is_empty() {
+        return None;
+    }
+
+    let mut total = 0.0;
+    if !scout_usage.is_empty() {
+        let pricing = find_model_pricing_with_fallback(models, kind, scout_model)?;
+        total += pricing.estimate_cost(scout_usage);
+    }
+    if !skeptic_usage.is_empty() {
+        let pricing = find_model_pricing_with_fallback(models, kind, scorer_model)?;
         total += pricing.estimate_cost(skeptic_usage);
     }
 
@@ -783,11 +896,8 @@ pub fn parse_models_dev_json(
 
     let mut out = Vec::new();
     for (id_key, val) in models_map {
-        let id = val
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or(id_key)
-            .to_string();
+        let raw_id = val.get("id").and_then(Value::as_str).unwrap_or(id_key);
+        let id = normalize_catalog_model_id(kind, provider_key, raw_id);
         let name = val
             .get("name")
             .and_then(Value::as_str)
@@ -847,9 +957,14 @@ fn parse_model_pricing(val: &Value) -> Option<ModelPricing> {
     if !input.is_finite() || !output.is_finite() || input < 0.0 || output < 0.0 {
         return None;
     }
+    let cache_read = val
+        .pointer("/cost/cache_read")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
     Some(ModelPricing {
         input_per_million: input,
         output_per_million: output,
+        cache_read_per_million: cache_read,
     })
 }
 
@@ -1055,6 +1170,7 @@ mod tests {
             Some(ModelPricing {
                 input_per_million: 3.0,
                 output_per_million: 15.0,
+                cache_read_per_million: None,
             })
         );
     }
@@ -1067,7 +1183,7 @@ mod tests {
                     "claude-sonnet-5-6": {
                         "id": "claude-sonnet-5-6",
                         "name": "Claude Sonnet 5.6",
-                        "cost": { "input": 3.0, "output": 15.0 }
+                        "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.3 }
                     },
                     "claude-haiku-5-5": {
                         "id": "claude-haiku-5-5",
@@ -1087,10 +1203,14 @@ mod tests {
         let scout_usage = TokenUsage {
             input_tokens: 10_000,
             output_tokens: 2_000,
+            thoughts_tokens: 500,
+            cached_input_tokens: 0,
         };
         let skeptic_usage = TokenUsage {
             input_tokens: 5_000,
             output_tokens: 1_000,
+            thoughts_tokens: 0,
+            cached_input_tokens: 0,
         };
 
         // Scout: (10_000 * 3 + 2_000 * 15) / 1e6 = 0.06
@@ -1104,6 +1224,24 @@ mod tests {
         )
         .unwrap();
         assert!((cost - 0.068).abs() < 1e-9);
+
+        // Cached input tokens apply cache_read pricing when available.
+        let cached_scout_usage = TokenUsage {
+            input_tokens: 10_000,
+            output_tokens: 2_000,
+            thoughts_tokens: 500,
+            cached_input_tokens: 8_000,
+        };
+        // Uncached 2,000 * 3.0 + Cached 8,000 * 0.3 + Output 2,000 * 15.0 = 6,000 + 2,400 + 30,000 = 38,400 / 1e6 = 0.0384
+        let cached_cost = estimate_run_cost(
+            &models,
+            "claude-sonnet-5-6",
+            cached_scout_usage,
+            "unpriced-model",
+            TokenUsage::default(),
+        )
+        .unwrap();
+        assert!((cached_cost - 0.0384).abs() < 1e-9);
 
         // Unused skeptic stage does not require scorer pricing
         let scout_only = estimate_run_cost(
@@ -1139,6 +1277,85 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn curated_gemini_models_provide_offline_fallback_pricing() {
+        for (kind, id, expected_in, expected_out) in [
+            (ProviderKind::Antigravity, "gemini-4-neon", 3.0, 15.0),
+            (ProviderKind::Antigravity, "gemini-4-carbon", 4.0, 20.0),
+            (ProviderKind::Antigravity, "gemini-4-hydrogen", 1.5, 7.5),
+            (ProviderKind::Gemini, "gemini-4-neon", 3.0, 15.0),
+            (ProviderKind::Gemini, "gemini-4-carbon", 4.0, 20.0),
+            (ProviderKind::Gemini, "gemini-4-hydrogen", 1.5, 7.5),
+            (ProviderKind::Gemini, "gemini-3.8-flash", 1.5, 7.5),
+        ] {
+            let pricing = find_model_pricing_with_fallback(&[], kind, id)
+                .unwrap_or_else(|| panic!("expected curated fallback pricing for {id}"));
+            assert_eq!(pricing.input_per_million, expected_in);
+            assert_eq!(pricing.output_per_million, expected_out);
+            assert!(pricing.cache_read_per_million.is_some());
+        }
+
+        // Fallback cost estimation works offline (empty live catalog) using curated Gemini rates.
+        let cost = estimate_run_cost_with_fallback(
+            &[],
+            ProviderKind::Antigravity,
+            "gemini-4-neon",
+            TokenUsage {
+                input_tokens: 100_000,
+                output_tokens: 10_000,
+                thoughts_tokens: 8_000,
+                cached_input_tokens: 50_000,
+            },
+            "gemini-4-hydrogen",
+            TokenUsage {
+                input_tokens: 10_000,
+                output_tokens: 2_000,
+                thoughts_tokens: 500,
+                cached_input_tokens: 0,
+            },
+        )
+        .unwrap();
+        // Scout: (50k * 3.0 + 50k * 0.15 + 10k * 15.0) / 1e6 = 0.15 + 0.0075 + 0.15 = 0.3075
+        // Skeptic: (10k * 1.5 + 2k * 7.5) / 1e6 = 0.015 + 0.015 = 0.0300
+        assert!((cost - 0.3375).abs() < 1e-9, "unexpected cost: {cost}");
+    }
+
+    #[test]
+    fn matches_provider_prefixed_model_ids_without_cross_matching_providers() {
+        let prefixed_raw = json!({
+            "google": {
+                "models": {
+                    "google/gemini-4-neon": {
+                        "id": "google/gemini-4-neon",
+                        "name": "Gemini 4 Neon",
+                        "cost": { "input": 3.5, "output": 16.0, "cache_read": 0.2 }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let parsed =
+            parse_models_dev_json(&prefixed_raw, ProviderKind::Antigravity, "google").unwrap();
+        assert_eq!(parsed[0].id, "gemini-4-neon");
+        for query in [
+            "gemini-4-neon",
+            "google/gemini-4-neon",
+            "models/gemini-4-neon",
+        ] {
+            assert_eq!(
+                find_model_pricing(&parsed, query)
+                    .unwrap()
+                    .input_per_million,
+                3.5
+            );
+        }
+
+        let openrouter_models = curated_models(ProviderKind::Openrouter);
+        assert!(find_model_info(&openrouter_models, "google/gemini-4-neon").is_some());
+        assert!(find_model_info(&openrouter_models, "gemini-4-neon").is_some());
+        assert!(find_model_info(&openrouter_models, "openai/gemini-4-neon").is_none());
     }
 
     #[tokio::test]

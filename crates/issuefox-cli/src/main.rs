@@ -11,8 +11,8 @@ use tracing_subscriber::EnvFilter;
 use cli::{Cli, Commands, DismissalsAction, ModelsArgs, OutputFormat, ScanArgs};
 use issuefox_core::catalog::{CatalogSource, list_models_from_catalog, list_models_live};
 use issuefox_core::ci::{
-    CiCreationParams, ScanReport, format_cost_usd, format_token_count, post_pr_comment,
-    render_json, render_markdown, run_ci_creation,
+    CiCreationParams, ScanReport, format_cost_usd, format_token_count, format_token_usage_summary,
+    post_pr_comment, render_json, render_markdown, run_ci_creation,
 };
 use issuefox_core::config::{
     Config, DEFAULT_CATALOG_URL, ProviderConfig, ProviderKind, TrackerKind,
@@ -293,6 +293,10 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
             tracker: tracker_ref,
         },
         |event| {
+            if let Some(line) = format_progress_diagnostic(&event, show_tty_progress) {
+                eprintln!("{line}");
+                return;
+            }
             if !show_tty_progress {
                 match event {
                     ProgressEvent::ToolsAutoDisabled { model, reason } => {
@@ -333,15 +337,13 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                     provider,
                     scout_model,
                     scorer_model,
+                    scout_thinking_level,
+                    scorer_thinking_level,
                 } => {
-                    let scout_thinking = cfg
-                        .provider
-                        .resolved_thinking_level()
+                    let scout_thinking = scout_thinking_level
                         .map(|t| format!(" [thinking: {t}]"))
                         .unwrap_or_default();
-                    let scorer_thinking = cfg
-                        .provider
-                        .resolved_scorer_thinking_level()
+                    let scorer_thinking = scorer_thinking_level
                         .map(|t| format!(" [thinking: {t}]"))
                         .unwrap_or_default();
                     eprintln!(
@@ -396,6 +398,7 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                         model.cyan()
                     );
                 }
+                ProgressEvent::BudgetReached { .. } | ProgressEvent::StageFailed { .. } => {}
                 ProgressEvent::Completed {
                     token_usage,
                     estimated_cost_usd,
@@ -406,10 +409,8 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                             .map(|c| format!(" | Est. cost: {}", format_cost_usd(c).green()))
                             .unwrap_or_default();
                         eprintln!(
-                            "   Tokens: {} in / {} out ({} total){}",
-                            format_token_count(token_usage.input_tokens),
-                            format_token_count(token_usage.output_tokens),
-                            format_token_count(token_usage.total_tokens()),
+                            "   Tokens: {}{}",
+                            format_token_usage_summary(token_usage),
                             cost_part
                         );
                     }
@@ -439,6 +440,7 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
                 capped_by_max_create: 0,
                 token_usage: pipeline_out.token_usage,
                 estimated_cost_usd: pipeline_out.estimated_cost_usd,
+                budget_guard_note: pipeline_out.budget_guard_note,
             };
             post_and_log_pr_comment(&report, pr_number, pr_tracker_ref).await?;
         }
@@ -475,6 +477,7 @@ async fn handle_scan(explicit_config: Option<&Path>, args: ScanArgs) -> Result<(
             capped_by_max_create,
             token_usage: pipeline_out.token_usage,
             estimated_cost_usd: pipeline_out.estimated_cost_usd,
+            budget_guard_note: pipeline_out.budget_guard_note,
         };
 
         if let Some(pr_number) = pr_comment {
@@ -547,6 +550,85 @@ async fn post_and_log_pr_comment(
         }
     }
     Ok(())
+}
+
+fn format_progress_diagnostic(event: &ProgressEvent, colored: bool) -> Option<String> {
+    match event {
+        ProgressEvent::BudgetReached {
+            stage,
+            reason,
+            token_usage,
+            estimated_cost_usd,
+        } => {
+            let body = format_budget_reached(stage, reason, *token_usage, *estimated_cost_usd);
+            if colored {
+                Some(format!("{} {body}", "warn:".yellow().bold()))
+            } else {
+                Some(format!("warn: {body}"))
+            }
+        }
+        ProgressEvent::StageFailed {
+            stage,
+            model,
+            turns_completed,
+            token_usage,
+            estimated_cost_usd,
+            ..
+        } => {
+            let body = format_stage_failed(
+                stage,
+                model,
+                *turns_completed,
+                *token_usage,
+                *estimated_cost_usd,
+            );
+            if colored {
+                Some(format!("{} {body}", "error:".red().bold()))
+            } else {
+                Some(format!("error: {body}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn format_cost_suffix(estimated_cost_usd: Option<f64>) -> String {
+    estimated_cost_usd
+        .map(|c| format!(" | Est. cost: {}", format_cost_usd(c)))
+        .unwrap_or_default()
+}
+
+fn format_budget_reached(
+    stage: &str,
+    reason: &str,
+    token_usage: issuefox_core::llm::TokenUsage,
+    estimated_cost_usd: Option<f64>,
+) -> String {
+    format!(
+        "[{stage}] {reason} — usage: {}{}",
+        format_token_usage_summary(token_usage),
+        format_cost_suffix(estimated_cost_usd)
+    )
+}
+
+fn format_stage_failed(
+    stage: &str,
+    model: &str,
+    turns_completed: usize,
+    token_usage: issuefox_core::llm::TokenUsage,
+    estimated_cost_usd: Option<f64>,
+) -> String {
+    if token_usage.is_empty() {
+        format!(
+            "stage '{stage}' (model: {model}) failed after {turns_completed} completed turn(s) with 0 reported tokens (failed in-flight request may have incurred provider billing)"
+        )
+    } else {
+        format!(
+            "stage '{stage}' (model: {model}) failed after {turns_completed} completed turn(s) — accumulated usage: {}{} (failed in-flight request may have incurred additional provider billing)",
+            format_token_usage_summary(token_usage),
+            format_cost_suffix(estimated_cost_usd)
+        )
+    }
 }
 
 fn resolve_scope_selection(args: &ScanArgs) -> ScopeSelection {

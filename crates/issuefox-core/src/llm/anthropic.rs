@@ -33,6 +33,10 @@ struct AnthropicUsage {
     input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
 }
 
 fn push_user_turn_block(encoded_messages: &mut Vec<Value>, block: Value) {
@@ -238,12 +242,27 @@ impl LlmProvider for AnthropicProvider {
         }
 
         let usage = parsed.usage.and_then(|u| {
-            if u.input_tokens.is_none() && u.output_tokens.is_none() {
+            if u.input_tokens.is_none()
+                && u.output_tokens.is_none()
+                && u.cache_creation_input_tokens.is_none()
+                && u.cache_read_input_tokens.is_none()
+            {
                 None
             } else {
+                let cached_input_tokens = u.cache_read_input_tokens.unwrap_or(0);
+                // Anthropic reports non-cached input_tokens separately from cache_creation and
+                // cache_read tokens; sum them so `input_tokens` consistently represents total
+                // input tokens (with `cached_input_tokens` as the cached subset).
+                let input_tokens = u
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(u.cache_creation_input_tokens.unwrap_or(0))
+                    .saturating_add(cached_input_tokens);
                 Some(TokenUsage {
-                    input_tokens: u.input_tokens.unwrap_or(0),
+                    input_tokens,
                     output_tokens: u.output_tokens.unwrap_or(0),
+                    thoughts_tokens: 0,
+                    cached_input_tokens,
                 })
             }
         });
@@ -313,6 +332,8 @@ mod tests {
             Some(TokenUsage {
                 input_tokens: 512,
                 output_tokens: 88,
+                thoughts_tokens: 0,
+                cached_input_tokens: 0,
             })
         );
     }
@@ -364,6 +385,52 @@ mod tests {
             Some(TokenUsage {
                 input_tokens: 200,
                 output_tokens: 40,
+                thoughts_tokens: 0,
+                cached_input_tokens: 0,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn accounts_for_anthropic_cached_input_tokens() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [{ "type": "text", "text": "cached-ok" }],
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_creation_input_tokens": 50,
+                    "cache_read_input_tokens": 850,
+                    "output_tokens": 120
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = AnthropicProvider::new(server.uri(), "test-key".into(), 30).unwrap();
+        let resp = provider
+            .complete(&CompletionRequest {
+                model: "claude-sonnet-5-6".into(),
+                messages: vec![Message::user("hi")],
+                tools: vec![],
+                tool_choice: ToolChoice::Auto,
+                temperature: 0.1,
+                max_tokens: 256,
+                json_mode: false,
+                thinking_level: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resp.usage,
+            Some(TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 120,
+                thoughts_tokens: 0,
+                cached_input_tokens: 850,
             })
         );
     }

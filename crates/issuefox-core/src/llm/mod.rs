@@ -143,6 +143,12 @@ pub struct CompletionRequest {
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Subset of `output_tokens` spent on internal reasoning/thinking.
+    #[serde(default)]
+    pub thoughts_tokens: u64,
+    /// Subset of `input_tokens` served from provider prompt/context cache.
+    #[serde(default)]
+    pub cached_input_tokens: u64,
 }
 
 impl TokenUsage {
@@ -151,7 +157,10 @@ impl TokenUsage {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.input_tokens == 0 && self.output_tokens == 0
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.thoughts_tokens == 0
+            && self.cached_input_tokens == 0
     }
 }
 
@@ -162,6 +171,10 @@ impl Add for TokenUsage {
         Self {
             input_tokens: self.input_tokens.saturating_add(rhs.input_tokens),
             output_tokens: self.output_tokens.saturating_add(rhs.output_tokens),
+            thoughts_tokens: self.thoughts_tokens.saturating_add(rhs.thoughts_tokens),
+            cached_input_tokens: self
+                .cached_input_tokens
+                .saturating_add(rhs.cached_input_tokens),
         }
     }
 }
@@ -170,6 +183,10 @@ impl AddAssign for TokenUsage {
     fn add_assign(&mut self, rhs: Self) {
         self.input_tokens = self.input_tokens.saturating_add(rhs.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
+        self.thoughts_tokens = self.thoughts_tokens.saturating_add(rhs.thoughts_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(rhs.cached_input_tokens);
     }
 }
 
@@ -327,16 +344,30 @@ mod tests {
         total += TokenUsage {
             input_tokens: 120,
             output_tokens: 30,
+            thoughts_tokens: 18,
+            cached_input_tokens: 50,
         };
         total += TokenUsage {
             input_tokens: 80,
             output_tokens: 20,
+            thoughts_tokens: 12,
+            cached_input_tokens: 40,
         };
 
         assert!(!total.is_empty());
         assert_eq!(total.input_tokens, 200);
         assert_eq!(total.output_tokens, 50);
+        assert_eq!(total.thoughts_tokens, 30);
+        assert_eq!(total.cached_input_tokens, 90);
+        // thoughts_tokens is a subset of output_tokens and cached_input_tokens is a subset of
+        // input_tokens, so total_tokens does not double-count them.
         assert_eq!(total.total_tokens(), 250);
+
+        // Legacy JSON without thoughts/cached fields deserializes with 0 defaults.
+        let legacy: TokenUsage =
+            serde_json::from_str(r#"{"input_tokens": 10, "output_tokens": 5}"#).unwrap();
+        assert_eq!(legacy.thoughts_tokens, 0);
+        assert_eq!(legacy.cached_input_tokens, 0);
     }
 
     #[test]

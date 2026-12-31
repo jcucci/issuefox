@@ -240,6 +240,14 @@ pub struct ScanArgs {
     #[arg(long)]
     pub timeout_secs: Option<u64>,
 
+    /// Optional per-scan cumulative token budget (stops further tool turns once reached)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_total_tokens: Option<u64>,
+
+    /// Optional per-scan estimated USD cost budget (stops further tool turns once reached)
+    #[arg(long, value_parser = parse_positive_usd)]
+    pub max_cost_usd: Option<f64>,
+
     /// Issue tracker backend (github, gitlab, linear)
     #[arg(long, value_enum)]
     pub tracker: Option<CliTracker>,
@@ -273,6 +281,8 @@ impl ScanArgs {
             max_turns: self.max_turns,
             no_tools: self.no_tools,
             timeout_secs: self.timeout_secs,
+            max_total_tokens: self.max_total_tokens,
+            max_cost_usd: self.max_cost_usd,
             resolve_latest: self.latest,
             focus: self.focus.clone(),
             max_suggestions: self.max_suggestions,
@@ -292,6 +302,19 @@ impl ScanArgs {
         let env_val = std::env::var("ISSUEFOX_PR_NUMBER").ok();
         resolve_pr_comment_from(self.pr_comment, env_val.as_deref())
     }
+}
+
+fn parse_positive_usd(raw: &str) -> std::result::Result<f64, String> {
+    let val: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid USD amount '{raw}': expected a positive number"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!(
+            "invalid USD amount '{raw}': must be a finite number greater than 0"
+        ));
+    }
+    Ok(val)
 }
 
 fn resolve_pr_comment_from(cli_value: Option<u64>, env_value: Option<&str>) -> Result<Option<u64>> {
@@ -437,5 +460,31 @@ mod tests {
         assert_eq!(lin_ov.linear_team.as_deref(), Some("ENG"));
 
         assert!(Cli::try_parse_from(["issuefox", "scan", "--tracker", "jira"]).is_err());
+    }
+
+    #[test]
+    fn parses_budget_guard_flags_and_rejects_non_positive_values() {
+        let parsed = Cli::try_parse_from([
+            "issuefox",
+            "scan",
+            "--max-total-tokens",
+            "150000",
+            "--max-cost-usd",
+            "0.50",
+        ])
+        .expect("should parse budget flags");
+        let Commands::Scan(scan) = parsed.command else {
+            panic!("expected scan subcommand");
+        };
+        assert_eq!(scan.max_total_tokens, Some(150_000));
+        assert_eq!(scan.max_cost_usd, Some(0.50));
+        let ov = scan.to_overrides();
+        assert_eq!(ov.max_total_tokens, Some(150_000));
+        assert_eq!(ov.max_cost_usd, Some(0.50));
+
+        assert!(Cli::try_parse_from(["issuefox", "scan", "--max-total-tokens", "0"]).is_err());
+        assert!(Cli::try_parse_from(["issuefox", "scan", "--max-cost-usd", "0"]).is_err());
+        assert!(Cli::try_parse_from(["issuefox", "scan", "--max-cost-usd", "-0.5"]).is_err());
+        assert!(Cli::try_parse_from(["issuefox", "scan", "--max-cost-usd", "NaN"]).is_err());
     }
 }
