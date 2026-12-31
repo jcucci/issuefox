@@ -3,7 +3,9 @@ use serde::Deserialize;
 
 use crate::config::ThinkingLevel;
 use crate::git::truncate_str;
-use crate::llm::{CompletionRequest, LlmProvider, Message, TokenUsage, extract_json_payload};
+use crate::llm::{
+    CompletionRequest, LlmProvider, Message, TokenUsage, ToolChoice, extract_json_payload,
+};
 use crate::scoring::{CandidateIssue, SkepticRating};
 use crate::state::DismissalStore;
 use crate::tracker::ExistingIssue;
@@ -41,6 +43,7 @@ pub async fn run_skeptic(
         model: model.to_string(),
         messages: vec![Message::system(system_prompt), Message::user(user_prompt)],
         tools: Vec::new(),
+        tool_choice: ToolChoice::Auto,
         temperature: 0.1,
         max_tokens: ThinkingLevel::output_token_budget(thinking_level, 3072),
         json_mode: true,

@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 use crate::config::ThinkingLevel;
 use crate::llm::{
-    CompletionRequest, CompletionResponse, LlmProvider, Role, TokenUsage, ToolCall, send_with_retry,
+    CompletionRequest, CompletionResponse, LlmProvider, Role, TokenUsage, ToolCall, ToolChoice,
+    send_with_retry,
 };
 
 pub struct AnthropicProvider {
@@ -175,6 +176,9 @@ impl AnthropicProvider {
                 })
                 .collect();
             payload["tools"] = Value::Array(tools);
+            if req.tool_choice == ToolChoice::None {
+                payload["tool_choice"] = json!({ "type": "none" });
+            }
         }
 
         payload
@@ -291,6 +295,7 @@ mod tests {
                 model: "claude-sonnet-5-6".into(),
                 messages: vec![Message::system("sys"), Message::user("hi")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.1,
                 max_tokens: 1024,
                 json_mode: false,
@@ -344,6 +349,7 @@ mod tests {
                 model: "claude-sonnet-5-6".into(),
                 messages: vec![Message::user("hi")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.1,
                 max_tokens: 256,
                 json_mode: false,
@@ -370,6 +376,7 @@ mod tests {
             model: "claude-sonnet-5-6".into(),
             messages: vec![Message::user("inspect")],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.2,
             max_tokens: 4096,
             json_mode: false,
@@ -430,6 +437,7 @@ mod tests {
                 model: "claude-sonnet-5-6".into(),
                 messages: vec![Message::user("scout")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.25,
                 max_tokens: 4096,
                 json_mode: true,
@@ -463,6 +471,7 @@ mod tests {
                 Message::tool_result("tu_1", "read_file", "fn main() {}"),
             ],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.25,
             max_tokens: 4096,
             json_mode: false,
@@ -508,6 +517,7 @@ mod tests {
                 Message::user("Tool budget reached. Now return ONLY the final JSON object."),
             ],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.25,
             max_tokens: 4096,
             json_mode: true,
@@ -554,6 +564,7 @@ mod tests {
                 Message::user("third part"),
             ],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.2,
             max_tokens: 1024,
             json_mode: false,
@@ -571,5 +582,74 @@ mod tests {
                 { "type": "text", "text": "third part" },
             ])
         );
+    }
+
+    #[test]
+    fn emits_tool_choice_none_with_tools_and_omits_for_auto_or_empty() {
+        use crate::llm::ToolSpec;
+
+        let provider =
+            AnthropicProvider::new("https://example.test", "test-key".into(), 30).unwrap();
+        let tool = ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+        };
+
+        // ToolChoice::None with non-empty tools emits both "tools" and "tool_choice": {"type": "none"}
+        let none_payload = provider.build_payload(&CompletionRequest {
+            model: "claude-sonnet-5-6".into(),
+            messages: vec![
+                Message::user("initial scout prompt"),
+                Message::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "tu_1".into(),
+                        name: "read_file".into(),
+                        arguments: json!({ "path": "Cargo.toml" }),
+                        thought_signature: None,
+                    }],
+                ),
+                Message::tool_result("tu_1", "read_file", "[package]"),
+                Message::user("Tool budget reached. Return JSON only."),
+            ],
+            tools: vec![tool.clone()],
+            tool_choice: ToolChoice::None,
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: true,
+            thinking_level: None,
+        });
+        assert_eq!(none_payload["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(none_payload["tools"][0]["name"], "read_file");
+        assert_eq!(none_payload["tool_choice"], json!({ "type": "none" }));
+
+        // ToolChoice::Auto with non-empty tools emits "tools" and omits "tool_choice"
+        let auto_payload = provider.build_payload(&CompletionRequest {
+            model: "claude-sonnet-5-6".into(),
+            messages: vec![Message::user("inspect")],
+            tools: vec![tool],
+            tool_choice: ToolChoice::Auto,
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: false,
+            thinking_level: None,
+        });
+        assert_eq!(auto_payload["tools"].as_array().unwrap().len(), 1);
+        assert!(auto_payload.get("tool_choice").is_none());
+
+        // Empty tools never emits "tools" or "tool_choice", even if ToolChoice::None is set
+        let empty_payload = provider.build_payload(&CompletionRequest {
+            model: "claude-sonnet-5-6".into(),
+            messages: vec![Message::user("inspect")],
+            tools: vec![],
+            tool_choice: ToolChoice::None,
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: true,
+            thinking_level: None,
+        });
+        assert!(empty_payload.get("tools").is_none());
+        assert!(empty_payload.get("tool_choice").is_none());
     }
 }

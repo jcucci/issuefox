@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::config::ThinkingLevel;
 use crate::llm::{
     CompletionRequest, CompletionResponse, LlmProvider, Message, Role, TokenUsage, ToolCall,
-    send_with_retry,
+    ToolChoice, send_with_retry,
 };
 
 pub struct OpenAiCompatProvider {
@@ -162,13 +162,22 @@ impl OpenAiCompatProvider {
                 })
                 .collect();
             payload["tools"] = Value::Array(tools);
-            payload["tool_choice"] = json!("auto");
-        } else if opts.use_json_format && req.json_mode {
+            payload["tool_choice"] = match req.tool_choice {
+                ToolChoice::Auto => json!("auto"),
+                ToolChoice::None => json!("none"),
+            };
+        }
+
+        if opts.use_json_format && allows_json_format(req) {
             payload["response_format"] = json!({ "type": "json_object" });
         }
 
         payload
     }
+}
+
+fn allows_json_format(req: &CompletionRequest) -> bool {
+    req.json_mode && (req.tools.is_empty() || req.tool_choice == ToolChoice::None)
 }
 
 fn encode_message(m: &Message) -> Value {
@@ -240,8 +249,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 let err_lower = err_body.to_ascii_lowercase();
 
                 if opts.use_json_format
-                    && req.json_mode
-                    && req.tools.is_empty()
+                    && allows_json_format(req)
                     && err_lower.contains("response_format")
                 {
                     opts.use_json_format = false;
@@ -373,6 +381,7 @@ mod tests {
                 model: "qwen2.5-coder:14b".into(),
                 messages: vec![Message::user("inspect")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.2,
                 max_tokens: 1024,
                 json_mode: false,
@@ -450,6 +459,7 @@ mod tests {
                 model: "gpt-6.2-sol".into(),
                 messages: vec![Message::user("hi")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.1,
                 max_tokens: 256,
                 json_mode: false,
@@ -497,6 +507,7 @@ mod tests {
                 model: "gpt-6.2-sol".into(),
                 messages: vec![Message::user("hi")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.1,
                 max_tokens: 256,
                 json_mode: false,
@@ -542,6 +553,7 @@ mod tests {
                 model: "openai/gpt-6.2-sol".into(),
                 messages: vec![Message::user("hi")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.1,
                 max_tokens: 256,
                 json_mode: false,
@@ -577,6 +589,7 @@ mod tests {
             model: "gpt-6.2-sol".into(),
             messages: vec![Message::user("inspect")],
             tools: vec![],
+            tool_choice: ToolChoice::Auto,
             temperature: 0.2,
             max_tokens: 2048,
             json_mode: false,
@@ -663,6 +676,7 @@ mod tests {
                 model: "gpt-6.2-sol".into(),
                 messages: vec![Message::user("scout")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.25,
                 max_tokens: 4096,
                 json_mode: false,
@@ -696,6 +710,7 @@ mod tests {
                 model: "qwen2.5-coder:14b".into(),
                 messages: vec![Message::user("scout")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.2,
                 max_tokens: 1024,
                 json_mode: false,
@@ -743,6 +758,7 @@ mod tests {
                 model: "qwen2.5-coder:14b".into(),
                 messages: vec![Message::user("scout")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.2,
                 max_tokens: 1024,
                 json_mode: false,
@@ -798,6 +814,7 @@ mod tests {
                 model: "gpt-6.3-astra".into(),
                 messages: vec![Message::user("scout")],
                 tools: vec![],
+                tool_choice: ToolChoice::Auto,
                 temperature: 0.2,
                 max_tokens: 4096,
                 json_mode: false,
@@ -813,5 +830,135 @@ mod tests {
         assert!(second_body.get("reasoning_effort").is_none());
         assert_eq!(second_body["max_completion_tokens"], json!(4096));
         assert!(second_body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn serializes_tool_choice_none_with_tools_and_json_mode() {
+        use crate::llm::ToolSpec;
+
+        let provider = OpenAiCompatProvider::new(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            Some("sk-test".into()),
+            30,
+            true,
+        )
+        .unwrap();
+        let tool = ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+        };
+        let opts = PayloadOptions {
+            use_json_format: true,
+            include_thinking: true,
+            use_max_completion_tokens: false,
+        };
+        let make_req = |tools, tool_choice| CompletionRequest {
+            model: "anthropic/claude-sonnet-5".into(),
+            messages: vec![Message::user("turn")],
+            tools,
+            tool_choice,
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: true,
+            thinking_level: None,
+        };
+
+        // ToolChoice::None with non-empty tools emits tools, tool_choice="none", and response_format
+        let none_payload =
+            provider.build_payload(&make_req(vec![tool.clone()], ToolChoice::None), opts);
+        assert_eq!(none_payload["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(none_payload["tools"][0]["function"]["name"], "read_file");
+        assert_eq!(none_payload["tool_choice"], json!("none"));
+        assert_eq!(
+            none_payload["response_format"],
+            json!({ "type": "json_object" })
+        );
+
+        // ToolChoice::Auto with non-empty tools emits tool_choice="auto" and omits response_format
+        let auto_payload = provider.build_payload(&make_req(vec![tool], ToolChoice::Auto), opts);
+        assert_eq!(auto_payload["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(auto_payload["tool_choice"], json!("auto"));
+        assert!(auto_payload.get("response_format").is_none());
+
+        // Empty tools omits tools/tool_choice and preserves response_format when json_mode=true
+        let empty_payload = provider.build_payload(&make_req(vec![], ToolChoice::None), opts);
+        assert!(empty_payload.get("tools").is_none());
+        assert!(empty_payload.get("tool_choice").is_none());
+        assert_eq!(
+            empty_payload["response_format"],
+            json!({ "type": "json_object" })
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_without_response_format_when_tool_choice_none_is_rejected() {
+        use crate::llm::ToolSpec;
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("response_format is not supported with tools on this model"),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "{\"candidates\": []}" } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiCompatProvider::new(
+            "openrouter",
+            format!("{}/v1", server.uri()),
+            Some("test-key".into()),
+            30,
+            true,
+        )
+        .unwrap();
+
+        let resp = provider
+            .complete(&CompletionRequest {
+                model: "anthropic/claude-sonnet-5".into(),
+                messages: vec![Message::user("final turn")],
+                tools: vec![ToolSpec {
+                    name: "read_file".into(),
+                    description: "Read a file".into(),
+                    parameters: json!({ "type": "object" }),
+                }],
+                tool_choice: ToolChoice::None,
+                temperature: 0.25,
+                max_tokens: 4096,
+                json_mode: true,
+                thinking_level: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content, "{\"candidates\": []}");
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+
+        let first_body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(first_body["tool_choice"], json!("none"));
+        assert_eq!(
+            first_body["response_format"],
+            json!({ "type": "json_object" })
+        );
+
+        let second_body: Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert_eq!(second_body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(second_body["tool_choice"], json!("none"));
+        assert!(second_body.get("response_format").is_none());
     }
 }
