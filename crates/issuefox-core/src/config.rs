@@ -401,6 +401,7 @@ pub struct ScanOverrides {
     pub min_ai_score: Option<u8>,
     pub include_low: bool,
     pub ci_mode: bool,
+    pub no_create: bool,
     pub max_create: Option<usize>,
     pub tracker: Option<TrackerKind>,
     pub repo_slug: Option<String>,
@@ -1171,6 +1172,9 @@ impl Config {
         if ov.include_low {
             self.scoring.include_low = true;
         }
+        if ov.no_create {
+            self.ci.auto_create = false;
+        }
         if let Some(max_c) = ov.max_create {
             self.ci.max_create = max_c;
         }
@@ -1798,5 +1802,25 @@ max_cost_usd = 0.75
                 "expected {k}={v} to fail"
             );
         }
+    }
+
+    #[test]
+    fn no_create_override_disables_ci_auto_create_without_enabling_when_unset() {
+        let mut cfg = Config::default();
+        assert!(cfg.ci.auto_create);
+
+        cfg.apply_overrides(&ScanOverrides {
+            no_create: true,
+            ..ScanOverrides::default()
+        });
+        assert!(!cfg.ci.auto_create);
+
+        let mut from_toml: Config = toml::from_str("[ci]\nauto_create = false\n").unwrap();
+        from_toml.apply_overrides(&ScanOverrides::default());
+        assert!(!from_toml.ci.auto_create);
+
+        let mut enabled_toml: Config = toml::from_str("[ci]\nauto_create = true\n").unwrap();
+        enabled_toml.apply_overrides(&ScanOverrides::default());
+        assert!(enabled_toml.ci.auto_create);
     }
 }

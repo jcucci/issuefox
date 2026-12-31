@@ -184,6 +184,10 @@ pub struct ScanArgs {
     #[arg(long)]
     pub max_create: Option<usize>,
 
+    /// Disable issue creation in CI mode (sets ci.auto_create = false; still allows --pr-comment)
+    #[arg(long)]
+    pub no_create: bool,
+
     /// Post or update a sticky summary comment on the given pull request number [env: ISSUEFOX_PR_NUMBER]
     #[arg(
         long,
@@ -192,7 +196,7 @@ pub struct ScanArgs {
     )]
     pub pr_comment: Option<u64>,
 
-    /// Never create issues; preview what would be created
+    /// Never create issues or post PR comments; side-effect-free preview
     #[arg(long)]
     pub dry_run: bool,
 
@@ -290,6 +294,7 @@ impl ScanArgs {
             min_ai_score: self.min_ai_score,
             include_low: self.include_low,
             ci_mode: self.ci,
+            no_create: self.no_create,
             max_create: self.max_create,
             tracker: self.tracker.map(Into::into),
             repo_slug: self.repo_slug.clone(),
@@ -486,5 +491,41 @@ mod tests {
         assert!(Cli::try_parse_from(["issuefox", "scan", "--max-cost-usd", "0"]).is_err());
         assert!(Cli::try_parse_from(["issuefox", "scan", "--max-cost-usd", "-0.5"]).is_err());
         assert!(Cli::try_parse_from(["issuefox", "scan", "--max-cost-usd", "NaN"]).is_err());
+    }
+
+    #[test]
+    fn parses_no_create_flag_and_maps_to_scan_overrides() {
+        let parsed = Cli::try_parse_from([
+            "issuefox",
+            "scan",
+            "--ci",
+            "--no-create",
+            "--pr-comment",
+            "42",
+        ])
+        .expect("should parse --ci --no-create --pr-comment 42");
+        let Commands::Scan(scan) = parsed.command else {
+            panic!("expected scan subcommand");
+        };
+        assert!(scan.ci);
+        assert!(scan.no_create);
+        assert!(!scan.dry_run);
+        assert_eq!(scan.pr_comment, Some(42));
+
+        let ov = scan.to_overrides();
+        assert!(ov.no_create);
+        let mut cfg = issuefox_core::config::Config::default();
+        assert!(cfg.ci.auto_create);
+        cfg.apply_overrides(&ov);
+        assert!(!cfg.ci.auto_create);
+
+        let default_parsed =
+            Cli::try_parse_from(["issuefox", "scan", "--ci", "--pr-comment", "42"])
+                .expect("should parse without --no-create");
+        let Commands::Scan(default_scan) = default_parsed.command else {
+            panic!("expected scan subcommand");
+        };
+        assert!(!default_scan.no_create);
+        assert!(!default_scan.to_overrides().no_create);
     }
 }

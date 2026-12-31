@@ -68,7 +68,7 @@ Build a fast, configurable **Rust CLI & CI tool** that inspects a scoped slice o
   - `human_value` (1–10) + `ai_readiness` (1–10) + quadrant rank badge + concise rationale.
 - **Triage & Creation Modes:**
   - Interactive CLI triage (`approve`, `edit`, `skip`, `dismiss`, `quit`).
-  - Headless CI mode (`--ci`) with score thresholds, hard `max_create` cap, `--dry-run`, and `markdown` / `json` output formats.
+  - Headless CI mode (`--ci`) with score thresholds, hard `max_create` cap, `--no-create` (comment-only PR preview mode), `--pr-comment`, `--dry-run` (side-effect-free preview), and `markdown` / `json` output formats.
   - Idempotent issue creation via hidden HTML fingerprint comment (`<!-- issuefox:fp=<sha256> -->`).
 - **Rejection Memory:**
   - Persistent dismissed-suggestion fingerprints in `.issuefox/dismissed.json` (can be git-tracked or gitignored per team preference).
@@ -134,7 +134,9 @@ issuefox scan [OPTIONS]
   Execution Mode:
     --ci                       Non-interactive mode (auto-creates above threshold)
     --max-create <N>           Hard cap on auto-created issues in CI mode (default: 3)
-    --dry-run                  Never create issues; print what would happen
+    --no-create                Disable issue creation in CI mode (sets ci.auto_create = false; still allows --pr-comment)
+    --pr-comment <NUMBER>      Post or update a sticky summary comment on the given PR number
+    --dry-run                  Never create issues or post PR comments; side-effect-free preview
     --format <tty|md|json>     Output format (default: tty locally, md in --ci)
 
   Provider Overrides:

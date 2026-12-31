@@ -159,7 +159,7 @@ pub async fn run_ci_creation(
         } else {
             let tracker = tracker.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "CI auto-creation requires configured tracker credentials and target (e.g. GITHUB_TOKEN + repo, GITLAB_TOKEN + project, or LINEAR_API_KEY + team), or pass --dry-run."
+                    "CI auto-creation requires configured tracker credentials and target (e.g. GITHUB_TOKEN + repo, GITLAB_TOKEN + project, or LINEAR_API_KEY + team), or pass --no-create / --dry-run."
                 )
             })?;
             let issue = tracker.create_issue(&req).await?;
@@ -737,5 +737,130 @@ mod tests {
         assert_eq!(md.matches("</details>").count(), 1);
         assert!(md.contains("&lt;/details&gt;"));
         assert!(md.contains("truncated to fit GitHub's 65,536-character PR comment limit"));
+    }
+
+    #[tokio::test]
+    async fn no_create_mode_posts_and_updates_pr_comment_without_creating_issues() {
+        let mut cfg = crate::config::Config::default();
+        cfg.apply_overrides(&crate::config::ScanOverrides {
+            ci_mode: true,
+            no_create: true,
+            ..crate::config::ScanOverrides::default()
+        });
+        assert!(!cfg.ci.auto_create);
+
+        let suggestions = vec![
+            make_suggestion("High 1", 9, 8, "fp1"),
+            make_suggestion("Mid 1", 7, 8, "fp2"),
+        ];
+        let tracker = FakeTracker::new();
+        let base_labels = vec!["issuefox".to_string()];
+
+        let (created, below, capped) = run_ci_creation(&CiCreationParams {
+            suggestions: &suggestions,
+            existing_issues: &[],
+            ci: &cfg.ci,
+            base_labels: &base_labels,
+            head_sha: "abc1234",
+            scope_label: "range main..HEAD",
+            dry_run: false,
+            tracker: Some(&tracker),
+        })
+        .await
+        .unwrap();
+
+        assert!(created.is_empty());
+        assert_eq!(below, 1);
+        assert_eq!(capped, 0);
+        assert!(tracker.created.lock().unwrap().is_empty());
+
+        let report = ScanReport {
+            scope: "range main..HEAD".into(),
+            head_sha: "abc1234".into(),
+            provider: "antigravity".into(),
+            model: "gemini-4-neon".into(),
+            scorer_model: "gemini-4-hydrogen".into(),
+            dry_run: false,
+            suggestions,
+            created,
+            below_ci_threshold: below,
+            capped_by_max_create: capped,
+            token_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+            budget_guard_note: None,
+        };
+
+        let first = post_pr_comment(&report, 42, Some(&tracker))
+            .await
+            .unwrap()
+            .expect("first comment should be posted");
+        assert!(!first.updated);
+
+        let second = post_pr_comment(&report, 42, Some(&tracker))
+            .await
+            .unwrap()
+            .expect("second comment should update in place");
+        assert!(second.updated);
+
+        assert!(tracker.created.lock().unwrap().is_empty());
+        let comments = tracker.comments.lock().unwrap();
+        assert_eq!(comments.len(), 2);
+        assert!(comments[0].1.starts_with(PR_COMMENT_MARKER));
+        assert!(
+            comments[0]
+                .1
+                .contains("**0** auto-created · **2** suggested for review")
+        );
+        assert!(comments[0].1.contains("Suggested only"));
+        assert!(!comments[0].1.contains("dry-run"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_mode_skips_both_issue_creation_and_pr_comment() {
+        let cfg = crate::config::Config::default();
+        assert!(cfg.ci.auto_create);
+
+        let suggestions = vec![make_suggestion("High 1", 9, 8, "fp1")];
+        let tracker = FakeTracker::new();
+        let base_labels = vec!["issuefox".to_string()];
+
+        let (created, below, capped) = run_ci_creation(&CiCreationParams {
+            suggestions: &suggestions,
+            existing_issues: &[],
+            ci: &cfg.ci,
+            base_labels: &base_labels,
+            head_sha: "abc1234",
+            scope_label: "range main..HEAD",
+            dry_run: true,
+            tracker: Some(&tracker),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].number, 0);
+        assert_eq!(created[0].html_url, "(dry-run)");
+        assert!(tracker.created.lock().unwrap().is_empty());
+
+        let report = ScanReport {
+            scope: "range main..HEAD".into(),
+            head_sha: "abc1234".into(),
+            provider: "antigravity".into(),
+            model: "gemini-4-neon".into(),
+            scorer_model: "gemini-4-hydrogen".into(),
+            dry_run: true,
+            suggestions,
+            created,
+            below_ci_threshold: below,
+            capped_by_max_create: capped,
+            token_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+            budget_guard_note: None,
+        };
+
+        let comment = post_pr_comment(&report, 42, Some(&tracker)).await.unwrap();
+        assert!(comment.is_none());
+        assert!(tracker.created.lock().unwrap().is_empty());
+        assert!(tracker.comments.lock().unwrap().is_empty());
     }
 }
