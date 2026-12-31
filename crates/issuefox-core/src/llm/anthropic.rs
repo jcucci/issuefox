@@ -34,6 +34,26 @@ struct AnthropicUsage {
     output_tokens: Option<u64>,
 }
 
+fn push_user_turn_block(encoded_messages: &mut Vec<Value>, block: Value) {
+    if let Some(last) = encoded_messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("user")
+    {
+        if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
+            arr.push(block);
+            return;
+        }
+        if let Some(prev_text) = last.get("content").and_then(Value::as_str) {
+            let prev_block = json!({ "type": "text", "text": prev_text });
+            last["content"] = json!([prev_block, block]);
+            return;
+        }
+    }
+    encoded_messages.push(json!({
+        "role": "user",
+        "content": [block],
+    }));
+}
+
 impl AnthropicProvider {
     pub fn new(base_url: impl Into<String>, api_key: String, timeout_secs: u64) -> Result<Self> {
         let mut headers = HeaderMap::new();
@@ -64,10 +84,26 @@ impl AnthropicProvider {
         for msg in &req.messages {
             match msg.role {
                 Role::System => system_parts.push(msg.content.clone()),
-                Role::User => encoded_messages.push(json!({
-                    "role": "user",
-                    "content": msg.content,
-                })),
+                Role::User => {
+                    // Merge into a preceding encoded "user" turn (e.g., tool_result blocks or
+                    // another user message) to avoid consecutive "user" turns rejected by Anthropic.
+                    if encoded_messages
+                        .last()
+                        .and_then(|m| m.get("role"))
+                        .and_then(Value::as_str)
+                        == Some("user")
+                    {
+                        push_user_turn_block(
+                            &mut encoded_messages,
+                            json!({ "type": "text", "text": msg.content }),
+                        );
+                    } else {
+                        encoded_messages.push(json!({
+                            "role": "user",
+                            "content": msg.content,
+                        }));
+                    }
+                }
                 Role::Assistant => {
                     let mut blocks = Vec::new();
                     // Anthropic requires thinking / redacted_thinking blocks to precede text and
@@ -96,17 +132,7 @@ impl AnthropicProvider {
                         "content": msg.content,
                     });
                     // Group consecutive tool_result blocks into a single user turn as required by Anthropic API
-                    if let Some(last) = encoded_messages.last_mut()
-                        && last.get("role").and_then(Value::as_str) == Some("user")
-                        && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
-                    {
-                        arr.push(result_block);
-                    } else {
-                        encoded_messages.push(json!({
-                            "role": "user",
-                            "content": [result_block],
-                        }));
-                    }
+                    push_user_turn_block(&mut encoded_messages, result_block);
                 }
             }
         }
@@ -448,5 +474,102 @@ mod tests {
         assert_eq!(assistant_blocks[1]["type"], "redacted_thinking");
         assert_eq!(assistant_blocks[2]["type"], "text");
         assert_eq!(assistant_blocks[3]["type"], "tool_use");
+    }
+
+    #[test]
+    fn merges_user_turn_following_tool_results_into_single_user_message() {
+        let provider =
+            AnthropicProvider::new("https://example.test", "test-key".into(), 30).unwrap();
+
+        let payload = provider.build_payload(&CompletionRequest {
+            model: "claude-sonnet-5-6".into(),
+            messages: vec![
+                Message::system("system instructions"),
+                Message::user("initial scout prompt"),
+                Message::assistant(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "tu_1".into(),
+                            name: "read_file".into(),
+                            arguments: json!({ "path": "Cargo.toml" }),
+                            thought_signature: None,
+                        },
+                        ToolCall {
+                            id: "tu_2".into(),
+                            name: "list_files".into(),
+                            arguments: json!({ "path": "src" }),
+                            thought_signature: None,
+                        },
+                    ],
+                ),
+                Message::tool_result("tu_1", "read_file", "[package]\nname = \"issuefox\""),
+                Message::tool_result("tu_2", "list_files", "lib.rs\nmain.rs"),
+                Message::user("Tool budget reached. Now return ONLY the final JSON object."),
+            ],
+            tools: vec![],
+            temperature: 0.25,
+            max_tokens: 4096,
+            json_mode: true,
+            thinking_level: None,
+        });
+
+        let messages = payload["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "initial scout prompt");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(
+            messages[2]["content"],
+            json!([
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "tu_1",
+                    "content": "[package]\nname = \"issuefox\"",
+                },
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "tu_2",
+                    "content": "lib.rs\nmain.rs",
+                },
+                {
+                    "type": "text",
+                    "text": "Tool budget reached. Now return ONLY the final JSON object.",
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn merges_consecutive_user_messages_into_single_user_message() {
+        let provider =
+            AnthropicProvider::new("https://example.test", "test-key".into(), 30).unwrap();
+
+        let payload = provider.build_payload(&CompletionRequest {
+            model: "claude-sonnet-5-6".into(),
+            messages: vec![
+                Message::user("first part"),
+                Message::user("second part"),
+                Message::user("third part"),
+            ],
+            tools: vec![],
+            temperature: 0.2,
+            max_tokens: 1024,
+            json_mode: false,
+            thinking_level: None,
+        });
+
+        let messages = payload["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(
+            messages[0]["content"],
+            json!([
+                { "type": "text", "text": "first part" },
+                { "type": "text", "text": "second part" },
+                { "type": "text", "text": "third part" },
+            ])
+        );
     }
 }
