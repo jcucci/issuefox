@@ -23,6 +23,7 @@ use crate::tracker::linear::LinearTracker;
 pub(crate) const TRACKER_MAX_RETRIES: u32 = 3;
 pub(crate) const TRACKER_BASE_BACKOFF: Duration = Duration::from_secs(1);
 pub(crate) const TRACKER_MAX_BACKOFF: Duration = Duration::from_secs(10);
+pub(crate) const TRACKER_MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 pub(crate) const MAX_COMMENT_PAGES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,26 +161,29 @@ pub fn build_github_pr_tracker(
     Ok(Some(Arc::new(tracker)))
 }
 
+fn parse_retry_after(headers: &HeaderMap, now: chrono::DateTime<Utc>) -> Option<Duration> {
+    let trimmed = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let dt = chrono::DateTime::parse_from_rfc2822(trimmed).ok()?;
+    let secs = dt.signed_duration_since(now).num_seconds().max(0) as u64;
+    Some(Duration::from_secs(secs))
+}
+
 pub(crate) fn retry_delay(
     headers: &HeaderMap,
     attempt: u32,
     base_delay: Duration,
-    max_delay: Duration,
+    max_backoff: Duration,
+    max_retry_after: Duration,
 ) -> Duration {
-    if let Some(raw) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()) {
-        let trimmed = raw.trim();
-        if let Ok(secs) = trimmed.parse::<u64>() {
-            return Duration::from_secs(secs).min(max_delay);
-        }
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
-            let delta = dt.signed_duration_since(Utc::now());
-            let secs = delta.num_seconds().max(0) as u64;
-            return Duration::from_secs(secs).min(max_delay);
-        }
+    if let Some(delay) = parse_retry_after(headers, Utc::now()) {
+        return delay.min(max_retry_after);
     }
 
     let multiplier = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
-    base_delay.saturating_mul(multiplier).min(max_delay)
+    base_delay.saturating_mul(multiplier).min(max_backoff)
 }
 
 fn is_retryable_response(status: StatusCode, headers: &HeaderMap, policy: RetryPolicy) -> bool {
@@ -217,6 +221,7 @@ where
             attempt,
             TRACKER_BASE_BACKOFF,
             TRACKER_MAX_BACKOFF,
+            TRACKER_MAX_RETRY_AFTER,
         );
         drop(resp);
         attempt += 1;
@@ -229,5 +234,94 @@ where
             "Transient tracker HTTP error; retrying after backoff"
         );
         tokio::time::sleep(delay).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers_with_retry_after(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, value.parse().unwrap());
+        headers
+    }
+
+    fn tracker_retry_delay(headers: &HeaderMap, attempt: u32) -> Duration {
+        retry_delay(
+            headers,
+            attempt,
+            TRACKER_BASE_BACKOFF,
+            TRACKER_MAX_BACKOFF,
+            TRACKER_MAX_RETRY_AFTER,
+        )
+    }
+
+    #[test]
+    fn retry_delay_caps_exponential_backoff_at_max_backoff() {
+        let empty = HeaderMap::new();
+        assert_eq!(tracker_retry_delay(&empty, 0), Duration::from_secs(1));
+        assert_eq!(tracker_retry_delay(&empty, 1), Duration::from_secs(2));
+        assert_eq!(tracker_retry_delay(&empty, 2), Duration::from_secs(4));
+        assert_eq!(tracker_retry_delay(&empty, 5), TRACKER_MAX_BACKOFF);
+        assert_eq!(tracker_retry_delay(&empty, u32::MAX), TRACKER_MAX_BACKOFF);
+    }
+
+    #[test]
+    fn retry_delay_honors_numeric_retry_after_above_max_backoff_up_to_cap() {
+        assert_eq!(
+            tracker_retry_delay(&headers_with_retry_after("0"), 0),
+            Duration::from_secs(0)
+        );
+        assert_eq!(
+            tracker_retry_delay(&headers_with_retry_after(" 60 "), 0),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            tracker_retry_delay(&headers_with_retry_after("120"), 0),
+            TRACKER_MAX_RETRY_AFTER
+        );
+        assert_eq!(
+            tracker_retry_delay(&headers_with_retry_after("3600"), 0),
+            TRACKER_MAX_RETRY_AFTER
+        );
+    }
+
+    #[test]
+    fn retry_delay_honors_http_date_retry_after_and_bounds_extremes() {
+        let now = Utc::now();
+
+        let sixty_secs_gmt = (now + chrono::TimeDelta::seconds(60))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let delay = tracker_retry_delay(&headers_with_retry_after(&sixty_secs_gmt), 0);
+        assert!(
+            delay >= Duration::from_secs(55) && delay <= Duration::from_secs(60),
+            "expected ~60s delay above TRACKER_MAX_BACKOFF, got {delay:?}"
+        );
+
+        let one_hour = (now + chrono::TimeDelta::seconds(3600)).to_rfc2822();
+        assert_eq!(
+            tracker_retry_delay(&headers_with_retry_after(&one_hour), 0),
+            TRACKER_MAX_RETRY_AFTER
+        );
+
+        let past = (now - chrono::TimeDelta::seconds(30)).to_rfc2822();
+        assert_eq!(
+            tracker_retry_delay(&headers_with_retry_after(&past), 2),
+            Duration::from_secs(0)
+        );
+    }
+
+    #[test]
+    fn retry_delay_falls_back_to_backoff_on_invalid_retry_after() {
+        assert_eq!(
+            tracker_retry_delay(&headers_with_retry_after("not-a-number"), 1),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            tracker_retry_delay(&headers_with_retry_after("-10"), 5),
+            TRACKER_MAX_BACKOFF
+        );
     }
 }
