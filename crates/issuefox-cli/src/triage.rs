@@ -292,8 +292,9 @@ pub async fn run_interactive_triage(
                         body: render_issue_body(suggestion, head_sha, scope_label),
                         labels: build_issue_labels(base_labels, suggestion),
                     };
-                    create_or_preview(&req, dry_run, tracker, &mut outcome).await?;
-                    break;
+                    if try_create_or_preview(&req, dry_run, tracker, &mut outcome).await {
+                        break;
+                    }
                 }
                 Ok(TriageAction::MergeRelated { issue_number, .. }) => {
                     if try_comment_or_preview(
@@ -334,14 +335,17 @@ pub async fn run_interactive_triage(
                     let initial_labels = build_issue_labels(base_labels, suggestion);
                     match edit_issue_in_editor(&suggestion.title, &initial_labels, &initial_body)? {
                         Some(edited) => {
-                            create_or_preview(&edited, dry_run, tracker, &mut outcome).await?;
+                            if try_create_or_preview(&edited, dry_run, tracker, &mut outcome).await
+                            {
+                                break;
+                            }
                         }
                         None => {
                             println!("{}", "Edit aborted (empty title); skipped.".yellow());
                             outcome.skipped += 1;
+                            break;
                         }
                     }
-                    break;
                 }
                 Ok(TriageAction::Skip) => {
                     outcome.skipped += 1;
@@ -383,24 +387,37 @@ enum PromptIssueResult {
     Quit,
 }
 
+fn extract_issue_digits(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        return Some(rest.trim());
+    }
+    if let Some((prefix, num)) = trimmed.split_once('-') {
+        let valid_prefix = prefix.chars().all(|c| c.is_ascii_alphanumeric())
+            && prefix.chars().any(|c| c.is_ascii_alphabetic());
+        return valid_prefix.then_some(num);
+    }
+    Some(trimmed)
+}
+
 fn parse_issue_number_input(raw: &str) -> std::result::Result<Option<u64>, String> {
+    const ERR_MSG: &str = "Enter a positive issue number or key (e.g. 42, #42, or ENG-42), or leave empty to go back.";
+
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed).trim();
-    match digits.parse::<u64>() {
-        Ok(n) if n >= 1 => Ok(Some(n)),
-        _ => Err(
-            "Enter a positive issue number (e.g. 42 or #42), or leave empty to go back."
-                .to_string(),
-        ),
-    }
+
+    extract_issue_digits(trimmed)
+        .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|d| d.parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .map(Some)
+        .ok_or_else(|| ERR_MSG.to_string())
 }
 
 fn prompt_issue_number() -> PromptIssueResult {
-    let prompt = Text::new("Target issue number (e.g. 42 or #42, leave empty to cancel):")
-        .with_help_message("Enter an issue number to append this suggestion as a comment")
+    let prompt = Text::new("Target issue number (e.g. 42, #42, or ENG-42; leave empty to cancel):")
+        .with_help_message("Enter an issue number or key to append this suggestion as a comment")
         .with_validator(|input: &str| match parse_issue_number_input(input) {
             Ok(_) => Ok(Validation::Valid),
             Err(msg) => Ok(Validation::Invalid(msg.into())),
@@ -497,6 +514,25 @@ async fn comment_or_preview(
         outcome.commented.push(comment);
     }
     Ok(())
+}
+
+async fn try_create_or_preview(
+    req: &NewIssueRequest,
+    dry_run: bool,
+    tracker: Option<&dyn IssueTracker>,
+    outcome: &mut TriageOutcome,
+) -> bool {
+    match create_or_preview(req, dry_run, tracker, outcome).await {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!(
+                "{} Failed to create issue '{}': {err}",
+                "error:".red().bold(),
+                req.title
+            );
+            false
+        }
+    }
 }
 
 async fn create_or_preview(
@@ -631,12 +667,24 @@ mod tests {
 
     struct FakeTracker {
         comments: Mutex<Vec<(u64, String, u64)>>,
+        fail_create_remaining: Mutex<usize>,
+        created_count: Mutex<u64>,
     }
 
     impl FakeTracker {
         fn new() -> Self {
             Self {
                 comments: Mutex::new(Vec::new()),
+                fail_create_remaining: Mutex::new(0),
+                created_count: Mutex::new(0),
+            }
+        }
+
+        fn failing_create_times(times: usize) -> Self {
+            Self {
+                comments: Mutex::new(Vec::new()),
+                fail_create_remaining: Mutex::new(times),
+                created_count: Mutex::new(0),
             }
         }
     }
@@ -648,9 +696,17 @@ mod tests {
         }
 
         async fn create_issue(&self, req: &NewIssueRequest) -> Result<CreatedIssue> {
+            let mut remaining = self.fail_create_remaining.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                anyhow::bail!("simulated transient tracker API failure");
+            }
+            let mut count = self.created_count.lock().unwrap();
+            *count += 1;
+            let number = *count;
             Ok(CreatedIssue {
-                number: 1,
-                html_url: "https://github.com/o/r/issues/1".into(),
+                number,
+                html_url: format!("https://github.com/o/r/issues/{number}"),
                 title: req.title.clone(),
             })
         }
@@ -760,10 +816,26 @@ mod tests {
         assert_eq!(parse_issue_number_input("42").unwrap(), Some(42));
         assert_eq!(parse_issue_number_input("#42").unwrap(), Some(42));
         assert_eq!(parse_issue_number_input("  #123  ").unwrap(), Some(123));
+        assert_eq!(parse_issue_number_input("ENG-42").unwrap(), Some(42));
+        assert_eq!(parse_issue_number_input("eng-42").unwrap(), Some(42));
+        assert_eq!(parse_issue_number_input("  ENG-42  ").unwrap(), Some(42));
+        assert_eq!(parse_issue_number_input("TEAM2-7").unwrap(), Some(7));
+        assert_eq!(parse_issue_number_input("2FA-12").unwrap(), Some(12));
+        assert_eq!(parse_issue_number_input("A-1").unwrap(), Some(1));
         assert!(parse_issue_number_input("0").is_err());
         assert!(parse_issue_number_input("#0").is_err());
         assert!(parse_issue_number_input("-5").is_err());
+        assert!(parse_issue_number_input("+42").is_err());
         assert!(parse_issue_number_input("abc").is_err());
+        assert!(parse_issue_number_input("ENG-0").is_err());
+        assert!(parse_issue_number_input("ENG-").is_err());
+        assert!(parse_issue_number_input("ENG-abc").is_err());
+        assert!(parse_issue_number_input("ENG--42").is_err());
+        assert!(parse_issue_number_input("ENG-42-1").is_err());
+        assert!(parse_issue_number_input("ENG-+42").is_err());
+        assert!(parse_issue_number_input("ENG- 42").is_err());
+        assert!(parse_issue_number_input("123-42").is_err());
+        assert!(parse_issue_number_input("#ENG-42").is_err());
     }
 
     #[test]
@@ -871,5 +943,39 @@ mod tests {
         assert!(!succeeded);
         assert!(recovery_outcome.commented.is_empty());
         assert_eq!(recovery_outcome.skipped, 0);
+    }
+
+    #[tokio::test]
+    async fn try_create_or_preview_handles_dry_run_missing_tracker_and_transient_error_recovery() {
+        let req = NewIssueRequest {
+            title: "Recover from transient failure".into(),
+            body: "## Summary\nDetails".into(),
+            labels: vec!["issuefox".into()],
+        };
+
+        // Dry run succeeds and records preview without calling tracker.
+        let dry_tracker = FakeTracker::failing_create_times(1);
+        let mut dry_outcome = TriageOutcome::default();
+        assert!(try_create_or_preview(&req, true, Some(&dry_tracker), &mut dry_outcome).await);
+        assert_eq!(dry_outcome.created.len(), 1);
+        assert_eq!(dry_outcome.created[0].number, 0);
+        assert_eq!(dry_outcome.created[0].html_url, "(dry-run)");
+        assert_eq!(*dry_tracker.created_count.lock().unwrap(), 0);
+
+        // Missing tracker without dry-run returns false without mutating outcome.
+        let mut missing_outcome = TriageOutcome::default();
+        assert!(!try_create_or_preview(&req, false, None, &mut missing_outcome).await);
+        assert!(missing_outcome.created.is_empty());
+
+        // Transient API error returns false so caller can stay in loop and retry successfully.
+        let flaky_tracker = FakeTracker::failing_create_times(1);
+        let mut outcome = TriageOutcome::default();
+        assert!(!try_create_or_preview(&req, false, Some(&flaky_tracker), &mut outcome).await);
+        assert!(outcome.created.is_empty());
+
+        assert!(try_create_or_preview(&req, false, Some(&flaky_tracker), &mut outcome).await);
+        assert_eq!(outcome.created.len(), 1);
+        assert_eq!(outcome.created[0].number, 1);
+        assert_eq!(outcome.created[0].title, req.title);
     }
 }
