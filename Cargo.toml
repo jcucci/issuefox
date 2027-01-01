@@ -20,7 +20,7 @@ dirs = "6"
 globset = "0.4"
 hex = "0.4"
 ignore = "0.4"
-inquire = "0.7"
+inquire = "0.9"
 jiff = { version = "1", default-features = false, features = ["std"] }
 owo-colors = "4"
 regex = "1"
