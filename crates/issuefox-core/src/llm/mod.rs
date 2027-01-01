@@ -8,18 +8,18 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use chrono::Utc;
 use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
 use crate::config::{ProviderConfig, ProviderKind, ThinkingLevel, WireProtocol};
+use crate::retry::retry_delay;
 
 pub(crate) const LLM_MAX_RETRIES: u32 = 3;
 pub(crate) const LLM_BASE_BACKOFF: Duration = Duration::from_secs(1);
 pub(crate) const LLM_MAX_BACKOFF: Duration = Duration::from_secs(10);
+pub(crate) const LLM_MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -199,28 +199,6 @@ pub struct CompletionResponse {
     pub finish_reason: Option<String>,
 }
 
-pub(crate) fn retry_delay(
-    headers: &HeaderMap,
-    attempt: u32,
-    base_delay: Duration,
-    max_delay: Duration,
-) -> Duration {
-    if let Some(raw) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()) {
-        let trimmed = raw.trim();
-        if let Ok(secs) = trimmed.parse::<u64>() {
-            return Duration::from_secs(secs).min(max_delay);
-        }
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
-            let delta = dt.signed_duration_since(Utc::now());
-            let secs = delta.num_seconds().max(0) as u64;
-            return Duration::from_secs(secs).min(max_delay);
-        }
-    }
-
-    let multiplier = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
-    base_delay.saturating_mul(multiplier).min(max_delay)
-}
-
 pub(crate) async fn send_with_retry<F>(
     provider_name: &str,
     build_req: F,
@@ -238,7 +216,13 @@ where
             return Ok(resp);
         }
 
-        let delay = retry_delay(resp.headers(), attempt, LLM_BASE_BACKOFF, LLM_MAX_BACKOFF);
+        let delay = retry_delay(
+            resp.headers(),
+            attempt,
+            LLM_BASE_BACKOFF,
+            LLM_MAX_BACKOFF,
+            LLM_MAX_RETRY_AFTER,
+        );
         drop(resp);
         attempt += 1;
         warn!(
@@ -372,28 +356,53 @@ mod tests {
 
     #[test]
     fn retry_delay_respects_retry_after_and_exponential_backoff() {
-        let base = Duration::from_secs(1);
-        let max = Duration::from_secs(10);
+        use reqwest::header::{HeaderMap, RETRY_AFTER};
+
+        let headers_with_retry_after = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, value.parse().unwrap());
+            headers
+        };
+        let llm_retry_delay = |headers: &HeaderMap, attempt: u32| {
+            retry_delay(
+                headers,
+                attempt,
+                LLM_BASE_BACKOFF,
+                LLM_MAX_BACKOFF,
+                LLM_MAX_RETRY_AFTER,
+            )
+        };
 
         let empty = HeaderMap::new();
-        assert_eq!(retry_delay(&empty, 0, base, max), Duration::from_secs(1));
-        assert_eq!(retry_delay(&empty, 1, base, max), Duration::from_secs(2));
-        assert_eq!(retry_delay(&empty, 2, base, max), Duration::from_secs(4));
-        assert_eq!(retry_delay(&empty, 5, base, max), Duration::from_secs(10));
+        assert_eq!(llm_retry_delay(&empty, 0), Duration::from_secs(1));
+        assert_eq!(llm_retry_delay(&empty, 1), Duration::from_secs(2));
+        assert_eq!(llm_retry_delay(&empty, 2), Duration::from_secs(4));
+        assert_eq!(llm_retry_delay(&empty, 5), LLM_MAX_BACKOFF);
+        assert_eq!(llm_retry_delay(&empty, u32::MAX), LLM_MAX_BACKOFF);
 
-        let mut with_header = HeaderMap::new();
-        with_header.insert(RETRY_AFTER, "3".parse().unwrap());
         assert_eq!(
-            retry_delay(&with_header, 0, base, max),
+            llm_retry_delay(&headers_with_retry_after("3"), 0),
             Duration::from_secs(3)
         );
-
-        let mut capped = HeaderMap::new();
-        capped.insert(RETRY_AFTER, "60".parse().unwrap());
-        assert_eq!(retry_delay(&capped, 0, base, max), Duration::from_secs(10));
-
-        let mut invalid = HeaderMap::new();
-        invalid.insert(RETRY_AFTER, "not-a-number".parse().unwrap());
-        assert_eq!(retry_delay(&invalid, 1, base, max), Duration::from_secs(2));
+        assert_eq!(
+            llm_retry_delay(&headers_with_retry_after("30"), 0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            llm_retry_delay(&headers_with_retry_after("60"), 0),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            llm_retry_delay(&headers_with_retry_after("120"), 0),
+            LLM_MAX_RETRY_AFTER
+        );
+        assert_eq!(
+            llm_retry_delay(&headers_with_retry_after("300"), 0),
+            LLM_MAX_RETRY_AFTER
+        );
+        assert_eq!(
+            llm_retry_delay(&headers_with_retry_after("not-a-number"), 1),
+            Duration::from_secs(2)
+        );
     }
 }

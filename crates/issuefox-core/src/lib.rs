@@ -5,6 +5,7 @@ pub mod config;
 pub mod git;
 pub mod llm;
 pub mod pipeline;
+pub(crate) mod retry;
 pub mod scoring;
 pub mod state;
 pub mod tracker;
