@@ -270,6 +270,7 @@ jobs:
     # Skip prerelease tags (e.g. v1.0.0-rc.1) so crates.io receives stable releases only.
     if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: read
       id-token: write
@@ -284,8 +285,9 @@ jobs:
 
       # crates.io Trusted Publishing (OIDC) can only be enabled after a crate's initial
       # publish. For the bootstrap v1.0.0 publish, set a temporary CARGO_REGISTRY_TOKEN
-      # repository secret; afterwards configure Trusted Publishing on crates.io for both
-      # `issuefox-core` and `issuefox` and delete the secret.
+      # secret in the `release` environment; afterwards configure Trusted Publishing on
+      # crates.io for both `issuefox-core` and `issuefox` (environment: `release`) and
+      # delete the secret.
       - name: Select crates.io authentication mode
         id: auth_mode
         shell: bash
