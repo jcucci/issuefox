@@ -77,7 +77,10 @@ impl GitLabTracker {
         }
 
         let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static("issuefox-cli/0.1"));
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static(concat!("issuefox/", env!("CARGO_PKG_VERSION"))),
+        );
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
         if let Some(tok) = token {

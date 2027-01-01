@@ -6,10 +6,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
-description = "AI-driven codebase issue scout — analyzes commits and existing GitHub issues to score, triage, and create high-signal follow-up issues."
+repository = "https://github.com/jcucci/issuefox"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -28,7 +29,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
-thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process"] }
 toml = "0.8"
 tracing = "0.1"

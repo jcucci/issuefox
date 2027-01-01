@@ -1,19 +1,34 @@
 [package]
-name = "issuefox-cli"
+name = "issuefox"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-description = "CLI frontend for issuefox — interactive terminal triage and headless CI issue scouting."
+repository.workspace = true
+documentation = "https://github.com/jcucci/issuefox#readme"
+readme = "../../README.md"
+description = "AI-driven codebase issue scout — interactive terminal triage and headless CI follow-up issue creation."
+keywords = ["cli", "ai", "github", "issues", "code-review"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "issuefox"
 path = "src/main.rs"
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.zip"
+pkg-fmt = "zip"
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 inquire.workspace = true
-issuefox-core = { path = "../issuefox-core" }
+issuefox-core = { version = "1.0.0", path = "../issuefox-core" }
 owo-colors.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

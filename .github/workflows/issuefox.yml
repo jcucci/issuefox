@@ -69,7 +69,7 @@ jobs:
       # Downloads and SHA256-verifies the prebuilt release binary for fast CI runs.
       # Fallback (building from source): if no GitHub Release exists yet (or when
       # testing unreleased changes inside the issuefox repository), this workflow
-      # falls back to `cargo build --release -p issuefox-cli` with Cargo caching.
+      # falls back to `cargo build --release -p issuefox` with Cargo caching.
       - name: Download issuefox release binary
         id: download
         if: steps.auth.outputs.configured == 'true'
@@ -86,7 +86,7 @@ jobs:
             Linux/aarch64) target="aarch64-unknown-linux-gnu" ;;
             Darwin/arm64)  target="aarch64-apple-darwin" ;;
             *)
-              echo "Unsupported platform ${os}/${arch}. Build from source with: cargo build --release -p issuefox-cli" >&2
+              echo "Unsupported platform ${os}/${arch}. Build from source with: cargo build --release -p issuefox" >&2
               exit 1
               ;;
           esac
@@ -174,7 +174,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked -p issuefox-cli
+          cargo build --release --locked -p issuefox
           workdir="${RUNNER_TEMP}/issuefox"
           mkdir -p "${workdir}"
           cp target/release/issuefox "${workdir}/issuefox"
