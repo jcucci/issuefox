@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,7 +57,7 @@ impl DismissalStore {
                 fingerprint,
                 title,
                 category,
-                dismissed_at: Utc::now().to_rfc3339(),
+                dismissed_at: Timestamp::now().to_string(),
             });
         }
     }

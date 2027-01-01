@@ -334,7 +334,7 @@ pub struct ProviderConfig {
     /// Optional per-scan estimated USD cost cap before stopping tool exploration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_usd: Option<f64>,
-    /// Dynamic model catalog URL (defaults to https://models.dev/api.json)
+    /// Dynamic model catalog URL (defaults to <https://models.dev/api.json>)
     pub catalog_url: String,
     /// Optional override directory for the local `models.dev.json` cache (primarily for tests).
     #[serde(skip)]

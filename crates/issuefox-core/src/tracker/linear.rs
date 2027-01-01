@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use chrono::{Duration as ChronoDuration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use reqwest::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::Deserialize;
@@ -386,7 +386,10 @@ impl LinearTracker {
         }
 
         let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static("issuefox-cli/0.1"));
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static(concat!("issuefox/", env!("CARGO_PKG_VERSION"))),
+        );
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
@@ -694,9 +697,10 @@ impl IssueTracker for LinearTracker {
             .await?;
 
         if opts.include_closed_days > 0 {
-            let since = (Utc::now() - ChronoDuration::days(opts.include_closed_days as i64))
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string();
+            let since = (Timestamp::now()
+                - SignedDuration::from_hours(i64::from(opts.include_closed_days) * 24))
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
             let closed = self
                 .fetch_paginated_issues(
                     "ClosedTeamIssues",

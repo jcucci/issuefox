@@ -214,7 +214,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use jiff::fmt::rfc2822::DateTimePrinter;
+    use jiff::{SignedDuration, Timestamp};
 
     use super::*;
 
@@ -266,10 +267,10 @@ mod tests {
 
     #[test]
     fn retry_delay_honors_http_date_retry_after_and_bounds_extremes() {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
-        let sixty_secs_gmt = (now + chrono::TimeDelta::seconds(60))
-            .format("%a, %d %b %Y %H:%M:%S GMT")
+        let sixty_secs_gmt = (now + SignedDuration::from_secs(60))
+            .strftime("%a, %d %b %Y %H:%M:%S GMT")
             .to_string();
         let delay = tracker_retry_delay(&headers_with_retry_after(&sixty_secs_gmt), 0);
         assert!(
@@ -277,13 +278,17 @@ mod tests {
             "expected ~60s delay above TRACKER_MAX_BACKOFF, got {delay:?}"
         );
 
-        let one_hour = (now + chrono::TimeDelta::seconds(3600)).to_rfc2822();
+        let one_hour = DateTimePrinter::new()
+            .timestamp_to_string(&(now + SignedDuration::from_secs(3600)))
+            .unwrap();
         assert_eq!(
             tracker_retry_delay(&headers_with_retry_after(&one_hour), 0),
             TRACKER_MAX_RETRY_AFTER
         );
 
-        let past = (now - chrono::TimeDelta::seconds(30)).to_rfc2822();
+        let past = DateTimePrinter::new()
+            .timestamp_to_string(&(now - SignedDuration::from_secs(30)))
+            .unwrap();
         assert_eq!(
             tracker_retry_delay(&headers_with_retry_after(&past), 2),
             Duration::from_secs(0)

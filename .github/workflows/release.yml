@@ -12,20 +12,80 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    name: Validate release metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Verify release tag matches workspace crate versions
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          release_tag = os.environ["RELEASE_TAG"]
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          pkgs = {p["name"]: p for p in meta["packages"]}
+
+          for crate in ("issuefox-core", "issuefox"):
+              if crate not in pkgs:
+                  sys.exit(f"Missing expected workspace crate '{crate}' in cargo metadata")
+              expected_tag = f"v{pkgs[crate]['version']}"
+              if release_tag != expected_tag:
+                  sys.exit(
+                      f"Release tag {release_tag} does not match {crate} version {expected_tag} in Cargo.toml"
+                  )
+
+          cli_deps = {d["name"]: d["req"] for d in pkgs["issuefox"]["dependencies"]}
+          core_ver = pkgs["issuefox-core"]["version"]
+          if cli_deps.get("issuefox-core") not in (f"^{core_ver}", f"={core_ver}", core_ver):
+              sys.exit(
+                  f"issuefox dependency on issuefox-core ({cli_deps.get('issuefox-core')!r}) does not match {core_ver}"
+              )
+          print(f"Verified tag {release_tag} matches issuefox-core and issuefox ({core_ver}).")
+          PY
+
   build:
     name: Build (${{ matrix.target }})
+    needs: validate
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
+            archive_ext: tar.gz
+            bin_ext: ""
             cross: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04
+            archive_ext: tar.gz
+            bin_ext: ""
             cross: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            bin_ext: .exe
             cross: false
     runs-on: ${{ matrix.os }}
     steps:
@@ -35,19 +95,6 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Verify release tag matches Cargo.toml version
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          pkg_version="$(cargo metadata --no-deps --format-version 1 | python3 -c "import json, sys; pkgs = json.load(sys.stdin)['packages']; print(next(p['version'] for p in pkgs if p['name'] == 'issuefox-cli'))")"
-          expected_tag="v${pkg_version}"
-          if [ "${RELEASE_TAG}" != "${expected_tag}" ]; then
-            echo "Release tag ${RELEASE_TAG} does not match issuefox-cli version ${expected_tag} in Cargo.toml" >&2
-            exit 1
-          fi
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -65,13 +112,15 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-        run: cargo build --release --locked -p issuefox-cli --target ${{ matrix.target }}
+        run: cargo build --release --locked -p issuefox --target ${{ matrix.target }}
 
       - name: Smoke test binary
         if: ${{ !matrix.cross }}
-        run: ./target/${{ matrix.target }}/release/issuefox --version
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/issuefox${{ matrix.bin_ext }} --version
 
-      - name: Package release archive
+      - name: Package release archive (tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
         shell: bash
         run: |
           set -euo pipefail
@@ -80,20 +129,34 @@ jobs:
             -C "target/${{ matrix.target }}/release" \
             issuefox
 
+      - name: Package release archive (zip)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive `
+            -Path "target/${{ matrix.target }}/release/issuefox.exe" `
+            -DestinationPath "dist/issuefox-${{ matrix.target }}.zip" `
+            -Force
+
       - name: Upload release archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: issuefox-${{ matrix.target }}
-          path: dist/issuefox-${{ matrix.target }}.tar.gz
+          path: dist/issuefox-${{ matrix.target }}.${{ matrix.archive_ext }}
           if-no-files-found: error
 
-  publish:
+  publish-github:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - name: Download release archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -105,8 +168,68 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum issuefox-*.tar.gz > SHA256SUMS.txt
+          shopt -s nullglob
+          archives=(issuefox-*.tar.gz issuefox-*.zip)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "No release archives found in dist/" >&2
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${archives[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/issuefox-*.tar.gz
+            dist/issuefox-*.zip
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          ver = tag.lstrip("v")
+          changelog = Path("CHANGELOG.md")
+          notes_path = Path("release-notes.md")
+
+          if not changelog.is_file():
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("has_notes=false\n")
+              raise SystemExit(0)
+
+          lines = changelog.read_text(encoding="utf-8").splitlines()
+          header_re = re.compile(rf"^##\s+\[?v?{re.escape(ver)}\]?(?:\s+-|\s*$)")
+          next_re = re.compile(r"^##\s+")
+
+          capture = False
+          captured = []
+          for line in lines:
+              if not capture:
+                  if header_re.match(line):
+                      capture = True
+              else:
+                  if next_re.match(line):
+                      break
+                  captured.append(line)
+
+          body = "\n".join(captured).strip()
+          if body:
+              notes_path.write_text(body + "\n", encoding="utf-8")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("has_notes=true\n")
+          else:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("has_notes=false\n")
+          PY
 
       - name: Create or update GitHub Release
         shell: bash
@@ -114,19 +237,114 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
         run: |
           set -euo pipefail
           if gh release view "${RELEASE_TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" dist/* --repo "${GH_REPO}" --clobber
-          elif [[ "${RELEASE_TAG}" == *-* ]]; then
-            gh release create "${RELEASE_TAG}" dist/* \
-              --repo "${GH_REPO}" \
-              --title "${RELEASE_TAG}" \
-              --generate-notes \
-              --prerelease
+            if [ "${HAS_NOTES}" = "true" ]; then
+              gh release edit "${RELEASE_TAG}" --repo "${GH_REPO}" --notes-file release-notes.md
+            fi
+            exit 0
+          fi
+
+          create_args=(
+            "${RELEASE_TAG}"
+            dist/*
+            --repo "${GH_REPO}"
+            --title "${RELEASE_TAG}"
+          )
+          if [ "${HAS_NOTES}" = "true" ]; then
+            create_args+=(--notes-file release-notes.md)
           else
-            gh release create "${RELEASE_TAG}" dist/* \
-              --repo "${GH_REPO}" \
-              --title "${RELEASE_TAG}" \
-              --generate-notes
+            create_args+=(--generate-notes)
+          fi
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            create_args+=(--prerelease)
+          fi
+          gh release create "${create_args[@]}"
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [build, publish-github]
+    # Skip prerelease tags (e.g. v1.0.0-rc.1) so crates.io receives stable releases only.
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # crates.io Trusted Publishing (OIDC) can only be enabled after a crate's initial
+      # publish. For the bootstrap v1.0.0 publish, set a temporary CARGO_REGISTRY_TOKEN
+      # repository secret; afterwards configure Trusted Publishing on crates.io for both
+      # `issuefox-core` and `issuefox` and delete the secret.
+      - name: Select crates.io authentication mode
+        id: auth_mode
+        shell: bash
+        env:
+          BOOTSTRAP_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${BOOTSTRAP_TOKEN//[[:space:]]/}" ]; then
+            echo "use_oidc=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "use_oidc=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Authenticate with crates.io Trusted Publishing (OIDC)
+        id: oidc
+        if: steps.auth_mode.outputs.use_oidc == 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish issuefox-core and issuefox to crates.io
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.oidc.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+
+          is_published() {
+            local crate="$1"
+            local status
+            status="$(curl -sS -o /dev/null -w '%{http_code}' \
+              -A "issuefox-release-ci (https://github.com/jcucci/issuefox)" \
+              "https://crates.io/api/v1/crates/${crate}/${version}")"
+            [ "${status}" = "200" ]
+          }
+
+          if is_published "issuefox-core"; then
+            echo "issuefox-core ${version} is already published on crates.io; skipping."
+          else
+            cargo publish --locked -p issuefox-core
+          fi
+
+          echo "Waiting for issuefox-core ${version} to appear in the crates.io sparse index..."
+          indexed="false"
+          for attempt in $(seq 1 30); do
+            if curl -fsSL "https://index.crates.io/is/su/issuefox-core" 2>/dev/null \
+              | grep -Fq "\"vers\":\"${version}\""; then
+              indexed="true"
+              break
+            fi
+            sleep 5
+          done
+          if [ "${indexed}" != "true" ]; then
+            echo "Timed out waiting for issuefox-core ${version} in sparse index." >&2
+            exit 1
+          fi
+
+          if is_published "issuefox"; then
+            echo "issuefox ${version} is already published on crates.io; skipping."
+          else
+            cargo publish --locked -p issuefox
           fi
