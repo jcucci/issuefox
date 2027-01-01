@@ -16,7 +16,7 @@ repository = "https://github.com/jcucci/issuefox"
 anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
-dirs = "6"
+dirs = "7"
 globset = "0.4"
 hex = "0.4"
 ignore = "0.4"
