@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use chrono::Utc;
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
@@ -16,6 +15,7 @@ use tracing::warn;
 
 use crate::config::{Config, TrackerConfig, TrackerKind};
 use crate::git::{detect_github_repo, detect_gitlab_project};
+use crate::retry::retry_delay;
 use crate::tracker::github::GitHubTracker;
 use crate::tracker::gitlab::GitLabTracker;
 use crate::tracker::linear::LinearTracker;
@@ -161,31 +161,6 @@ pub fn build_github_pr_tracker(
     Ok(Some(Arc::new(tracker)))
 }
 
-fn parse_retry_after(headers: &HeaderMap, now: chrono::DateTime<Utc>) -> Option<Duration> {
-    let trimmed = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
-    }
-    let dt = chrono::DateTime::parse_from_rfc2822(trimmed).ok()?;
-    let secs = dt.signed_duration_since(now).num_seconds().max(0) as u64;
-    Some(Duration::from_secs(secs))
-}
-
-pub(crate) fn retry_delay(
-    headers: &HeaderMap,
-    attempt: u32,
-    base_delay: Duration,
-    max_backoff: Duration,
-    max_retry_after: Duration,
-) -> Duration {
-    if let Some(delay) = parse_retry_after(headers, Utc::now()) {
-        return delay.min(max_retry_after);
-    }
-
-    let multiplier = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
-    base_delay.saturating_mul(multiplier).min(max_backoff)
-}
-
 fn is_retryable_response(status: StatusCode, headers: &HeaderMap, policy: RetryPolicy) -> bool {
     let is_rate_limited = status == StatusCode::TOO_MANY_REQUESTS
         || (status == StatusCode::FORBIDDEN && headers.contains_key(RETRY_AFTER));
@@ -239,6 +214,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
+
     use super::*;
 
     fn headers_with_retry_after(value: &str) -> HeaderMap {
