@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use chrono::{Duration as ChronoDuration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -328,9 +328,10 @@ impl IssueTracker for GitHubTracker {
             .await?;
 
         if opts.include_closed_days > 0 {
-            let since = (Utc::now() - ChronoDuration::days(opts.include_closed_days as i64))
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string();
+            let since = (Timestamp::now()
+                - SignedDuration::from_hours(i64::from(opts.include_closed_days) * 24))
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
             let closed = self.fetch_state_pages("closed", Some(&since), 100).await?;
             issues.extend(closed);
         }

@@ -14,11 +14,11 @@ categories = ["development-tools", "api-bindings"]
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
 dirs.workspace = true
 globset.workspace = true
 hex.workspace = true
 ignore.workspace = true
+jiff.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
